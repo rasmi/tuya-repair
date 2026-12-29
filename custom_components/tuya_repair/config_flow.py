@@ -6,7 +6,6 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import selector as s
 
 from . import const as c
@@ -14,6 +13,7 @@ from .cloud import CloudError
 from .manager import make_cloud
 from .sharing import STYLES
 
+FEEDER = "cwwsq"  # Tuya's category for pet feeders
 _PASSWORD = s.TextSelector(s.TextSelectorConfig(type=s.TextSelectorType.PASSWORD))
 PROJECT = {
     vol.Required(c.CONF_ACCESS_ID): str,
@@ -22,16 +22,13 @@ PROJECT = {
         s.SelectSelectorConfig(options=list(c.REGIONS), translation_key="region")
     ),
 }
-OPTIONS = {
+WIFI = {
     vol.Required(c.CONF_SSID): str,
     vol.Optional(c.CONF_WIFI_PASSWORD, default=""): _PASSWORD,
-    vol.Required(c.CONF_AUTO, default=True): bool,
-    vol.Required(c.CONF_REPAIR_SCENES, default=True): bool,
-    vol.Required(c.CONF_ALLOW_PLAINTEXT, default=True): bool,
 }
-DEVICE = {
-    vol.Required(c.CONF_DEVICE): s.DeviceSelector(s.DeviceSelectorConfig(integration=c.TUYA_DOMAIN)),
-}
+# Asked only when changing settings later. Setup uses these defaults.
+DEFAULTS = {c.CONF_AUTO: True, c.CONF_REPAIR_SCENES: True, c.CONF_ALLOW_PLAINTEXT: True}
+OPTIONS = {**WIFI, **{vol.Required(key, default=value): bool for key, value in DEFAULTS.items()}}
 
 
 class ReaddConfigFlow(ConfigFlow, domain=c.DOMAIN):
@@ -39,25 +36,13 @@ class ReaddConfigFlow(ConfigFlow, domain=c.DOMAIN):
 
     VERSION = 1
 
-    async def _learn(self, data: dict[str, Any], tuya_id: str) -> dict[str, Any]:
-        """Check everything a re-add needs from Tuya, while the device still works."""
-        device = await make_cloud(self.hass, data).device(tuya_id)
-        home = device.get("owner_id")
-        learned = {
-            c.CONF_TUYA_ID: tuya_id,
-            c.CONF_UUID: device.get("uuid"),
-            c.CONF_UID: device["uid"],
-            c.CONF_HOME_ID: str(home) if home else None,
-            c.CONF_PRODUCT_ID: device["product_id"],
-        }
-        refusals = []
-        for style in STYLES if c.CONF_TUYA_ENTRY in data else ("",):
-            learned[c.CONF_STYLE] = style
-            refused = await self._check({**data, **learned})
-            if not refused:
-                return learned
-            refusals.append(", ".join(refused))
-        raise CloudError("refused", " / ".join(refusals))
+    def __init__(self) -> None:
+        """Start with nothing known."""
+        self._devices: dict[str, tuple[str, str]] = {}  # Tuya ID: name, Tuya integration entry
+        self._tuya_id = ""
+        self._data: dict[str, Any] = dict(DEFAULTS)
+        self._reason = ""
+        self._only_scenes = False
 
     async def _check(self, data: dict[str, Any]) -> list[str]:
         """What Tuya refuses to do with this sign-in."""
@@ -88,40 +73,99 @@ class ReaddConfigFlow(ConfigFlow, domain=c.DOMAIN):
         )
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Choose how to sign in."""
-        return self.async_show_menu(step_id="user", menu_options=["existing", "project"])
+        """Ask which device, unless there is only one."""
+        likely = []
+        for entry in self.hass.config_entries.async_loaded_entries(c.TUYA_DOMAIN):
+            for device in entry.runtime_data.manager.device_map.values():
+                if getattr(device, "sub", False):  # joins through a hub, not WiFi
+                    continue
+                self._devices[device.id] = (device.name, entry.entry_id)
+                if getattr(device, "category", None) == FEEDER:
+                    likely.append(device.id)
+        if not self._devices:
+            return self.async_abort(reason="no_devices")
+        if user_input is None and len(self._devices) > 1:
+            choices = [
+                s.SelectOptionDict(value=tuya_id, label=name)
+                for tuya_id, (name, _) in sorted(self._devices.items(), key=lambda i: i[1][0].casefold())
+            ]
+            default = likely[0] if len(likely) == 1 else vol.UNDEFINED
+            return self.async_show_form(
+                step_id="user",
+                data_schema=vol.Schema(
+                    {
+                        vol.Required(c.CONF_DEVICE, default=default): s.SelectSelector(
+                            s.SelectSelectorConfig(options=choices, mode=s.SelectSelectorMode.DROPDOWN)
+                        )
+                    }
+                ),
+            )
+        self._tuya_id = user_input[c.CONF_DEVICE] if user_input else next(iter(self._devices))
+        self._data[c.CONF_TUYA_ENTRY] = self._devices[self._tuya_id][1]
+        return await self.async_step_ask_tuya()
 
-    async def async_step_existing(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Use the Tuya integration's sign-in."""
-        return await self._set_up("existing", {**DEVICE, **OPTIONS}, user_input)
+    async def async_step_ask_tuya(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Check that Tuya allows it before asking for anything else."""
+        refusals = []
+        only_scenes = False
+        try:
+            device = await make_cloud(self.hass, self._data).device(self._tuya_id)
+            home = device.get("owner_id")
+            self._data |= {
+                c.CONF_TUYA_ID: self._tuya_id,
+                c.CONF_UUID: device.get("uuid"),
+                c.CONF_UID: device["uid"],
+                c.CONF_HOME_ID: str(home) if home else None,
+                c.CONF_PRODUCT_ID: device["product_id"],
+            }
+        except CloudError as err:
+            refusals.append(f"finding the device: {err}")
+        else:
+            await self.async_set_unique_id(self._data[c.CONF_UUID] or self._tuya_id)
+            self._abort_if_unique_id_configured()
+            for style in STYLES if c.CONF_TUYA_ENTRY in self._data else ("",):
+                refused = await self._check({**self._data, c.CONF_STYLE: style})
+                if not refused or (len(refused) == 1 and "scenes" in refused[0]):
+                    self._data[c.CONF_STYLE] = style
+                    only_scenes = bool(refused)
+                if not refused:
+                    return await self.async_step_wifi()
+                refusals.append("; ".join(refused))
+        self._reason = "\n".join(f"- {r}" for r in dict.fromkeys(refusals))
+        self._only_scenes = only_scenes
+        return await self.async_step_refused()
+
+    async def async_step_refused(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Show why, and what can still be done."""
+        return self.async_show_menu(
+            step_id="refused",
+            menu_options=["ask_tuya", *(["without_scenes"] if self._only_scenes else []), "project"],
+            description_placeholders={"reason": self._reason, "device": self._name},
+        )
+
+    @property
+    def _name(self) -> str:
+        return self._devices[self._tuya_id][0]
+
+    async def async_step_without_scenes(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Go on with only the re-add."""
+        self._data[c.CONF_REPAIR_SCENES] = False
+        return await self.async_step_wifi()
 
     async def async_step_project(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Use a Tuya cloud project."""
-        return await self._set_up("project", {**DEVICE, **PROJECT, **OPTIONS}, user_input)
-
-    async def _set_up(
-        self, step: str, fields: dict[Any, Any], user_input: dict[str, Any] | None
-    ) -> ConfigFlowResult:
+        """Use a Tuya cloud project, offered only when the usual sign-in was refused."""
         if user_input is None:
-            return await self._form(step, fields, None)
-        device = dr.async_get(self.hass).async_get(user_input[c.CONF_DEVICE])
-        ids = [i[1] for i in device.identifiers if i[0] == c.TUYA_DOMAIN] if device else []
-        if not device or not ids:
-            return await self._form(step, fields, user_input, "that device is not from the Tuya integration")
-        data = {k: v for k, v in user_input.items() if k != c.CONF_DEVICE}
-        if step == "existing":
-            data[c.CONF_TUYA_ENTRY] = next(
-                e.entry_id
-                for e in self.hass.config_entries.async_entries(c.TUYA_DOMAIN)
-                if e.entry_id in device.config_entries
+            return await self._form("project", PROJECT, None)
+        self._data = {**DEFAULTS, **user_input}
+        return await self.async_step_ask_tuya()
+
+    async def async_step_wifi(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """The one thing Tuya can't tell us."""
+        if user_input is None:
+            return self.async_show_form(
+                step_id="wifi", data_schema=vol.Schema(WIFI), description_placeholders={"device": self._name}
             )
-        try:
-            data |= await self._learn(data, ids[0])
-        except CloudError as err:
-            return await self._form(step, fields, user_input, str(err))
-        await self.async_set_unique_id(data[c.CONF_UUID] or ids[0])
-        self._abort_if_unique_id_configured()
-        return self.async_create_entry(title=device.name_by_user or device.name or "Tuya device", data=data)
+        return self.async_create_entry(title=self._name, data={**self._data, **user_input})
 
     async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Change WiFi, account or options later."""

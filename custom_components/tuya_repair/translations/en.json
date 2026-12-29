@@ -3,46 +3,36 @@
   "config": {
     "step": {
       "user": {
-        "title": "Watch a Tuya device",
-        "description": "Do this while the device is working. The next step asks Tuya whether it allows everything a re-add needs, and changes nothing on your account.",
-        "menu_options": {
-          "existing": "Use the Tuya integration's sign-in",
-          "project": "Use a Tuya cloud project"
+        "title": "Which device keeps getting removed?",
+        "description": "Not in the list? Add it back in Smart Life once, then reload the Tuya integration and start again.",
+        "data": {
+          "device": "Device"
         }
       },
-      "existing": {
-        "title": "Use the Tuya integration's sign-in",
-        "description": "No new sign-in is needed. If Tuya refuses, its reason is shown here.",
+      "wifi": {
+        "title": "Which WiFi does {device} use?",
+        "description": "Tuya allows the repair. {device} forgets its WiFi when it's removed, so Home Assistant has to send it again over Bluetooth. This is sent encrypted if {device} supports that, and unencrypted for a few seconds if not.",
         "data": {
-          "device": "Device to watch",
           "ssid": "WiFi name (2.4 GHz)",
-          "wifi_password": "WiFi password",
-          "auto": "Re-add automatically",
-          "repair_scenes": "Also repair Smart Life routines",
-          "allow_plaintext": "Allow an unencrypted Bluetooth fallback"
-        },
-        "data_description": {
-          "allow_plaintext": "Used only if the device ignores the encrypted method. Your WiFi password could then be picked up by someone recording Bluetooth nearby during those few seconds.",
-          "repair_scenes": "Routines that were edited since they were last saved are left alone and reported to you."
+          "wifi_password": "WiFi password"
+        }
+      },
+      "refused": {
+        "title": "Tuya said no",
+        "description": "This sign-in can't do everything {device} needs:\n\n{reason}\n\nPlease copy this message and send it to whoever is helping you.",
+        "menu_options": {
+          "ask_tuya": "Try again",
+          "without_scenes": "Continue without scene repair",
+          "project": "Use a Tuya cloud project instead"
         }
       },
       "project": {
         "title": "Use a Tuya cloud project",
-        "description": "Do this while the device is working. It checks now that Tuya allows everything a re-add needs.",
+        "description": "The steps for creating one are in the README.",
         "data": {
-          "device": "Device to watch",
           "access_id": "Tuya project Access ID",
           "access_secret": "Tuya project Access Secret",
-          "region": "Tuya data center",
-          "ssid": "WiFi name (2.4 GHz)",
-          "wifi_password": "WiFi password",
-          "auto": "Re-add automatically",
-          "repair_scenes": "Also repair Smart Life routines",
-          "allow_plaintext": "Allow an unencrypted Bluetooth fallback"
-        },
-        "data_description": {
-          "allow_plaintext": "Used only if the device ignores the encrypted method. Your WiFi password could then be picked up by someone recording Bluetooth nearby during those few seconds.",
-          "repair_scenes": "Routines that were edited since they were last saved are left alone and reported to you."
+          "region": "Tuya data center"
         }
       },
       "reconfigure": {
@@ -54,12 +44,12 @@
           "ssid": "WiFi name (2.4 GHz)",
           "wifi_password": "WiFi password",
           "auto": "Re-add automatically",
-          "repair_scenes": "Also repair Smart Life routines",
+          "repair_scenes": "Also repair Smart Life scenes",
           "allow_plaintext": "Allow an unencrypted Bluetooth fallback"
         },
         "data_description": {
           "allow_plaintext": "Used only if the device ignores the encrypted method. Your WiFi password could then be picked up by someone recording Bluetooth nearby during those few seconds.",
-          "repair_scenes": "Routines that were edited since they were last saved are left alone and reported to you."
+          "repair_scenes": "Scenes that were edited since they were last saved are left alone and reported to you."
         }
       }
     },
@@ -68,7 +58,8 @@
     },
     "abort": {
       "already_configured": "This device is already being watched.",
-      "reconfigure_successful": "Saved."
+      "reconfigure_successful": "Saved.",
+      "no_devices": "No devices were found. Set up Home Assistant's Tuya integration first, and make sure it is running."
     }
   },
   "selector": {
@@ -100,7 +91,7 @@
           "ready_to_pair": "Asking to be paired",
           "pairing": "Pairing over Bluetooth",
           "joining": "Joining WiFi",
-          "repairing": "Repairing routines",
+          "repairing": "Repairing scenes",
           "failed": "Failed"
         },
         "state_attributes": {

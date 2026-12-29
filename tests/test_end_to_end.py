@@ -323,19 +323,22 @@ async def world(hass, socket_enabled, aiohttp_server):
         yield SimpleNamespace(hass=hass, servers=servers, radio=radio, tuya=tuya)
 
 
-async def add_entry(w, step="project", **changes):
-    hass = w.hass
-    flow = await hass.config_entries.flow.async_init(c.DOMAIN, context={"source": "user"})
-    await hass.config_entries.flow.async_configure(flow["flow_id"], {"next_step_id": step})
-    account = {"access_id": ACCESS, "access_secret": SECRET, "region": "us"} if step == "project" else {}
-    result = await hass.config_entries.flow.async_configure(
-        flow["flow_id"],
-        {
-            "device": find_device(hass, OLD).id, **account, "ssid": "Home",
-            "wifi_password": "pass word", "auto": True, "repair_scenes": True, "allow_plaintext": True, **changes,
-        },
-    )
-    await hass.async_block_till_done(wait_background_tasks=True)
+async def add_entry(w, project=True, access_secret=SECRET, **settings):
+    """Set up as an owner would. Without a project, only what Tuya's sign-in allows."""
+    flows = w.hass.config_entries.flow
+    result = await flows.async_init(c.DOMAIN, context={"source": "user"})
+    if project and result["step_id"] == "refused":
+        await flows.async_configure(result["flow_id"], {"next_step_id": "project"})
+        result = await flows.async_configure(
+            result["flow_id"], {"access_id": ACCESS, "access_secret": access_secret, "region": "us"}
+        )
+    if result.get("step_id") == "wifi":
+        result = await flows.async_configure(result["flow_id"], {"ssid": "Home", "wifi_password": "pass word"})
+        if settings:
+            entry = result["result"]
+            w.hass.config_entries.async_update_entry(entry, data={**entry.data, **settings})
+            await w.hass.config_entries.async_reload(entry.entry_id)
+    await w.hass.async_block_till_done(wait_background_tasks=True)
     return result
 
 
@@ -520,8 +523,24 @@ async def test_no_plaintext_when_turned_off(world):
 
 async def test_setup_explains_a_refusal(world):
     result = await add_entry(world, access_secret="wrong")
-    assert result["errors"] == {"base": "tuya"}
+    assert result["step_id"] == "refused"
     assert "Access Secret is wrong" in result["description_placeholders"]["reason"]
+
+
+async def test_setup_with_several_devices_suggests_the_feeder(world):
+    w = world
+    w.servers.sharing_allows = {"paring": True}
+    lamp = feeder("lampid")
+    lamp.name, lamp.category = "Lamp", "dj"
+    w.tuya.runtime_data.manager.device_map["lampid"] = lamp
+    flows = w.hass.config_entries.flow
+    result = await flows.async_init(c.DOMAIN, context={"source": "user"})
+    assert result["step_id"] == "user" and result["data_schema"]({}) == {"device": OLD}
+    result = await flows.async_configure(result["flow_id"], {"device": OLD})
+    result = await flows.async_configure(result["flow_id"], {"next_step_id": "without_scenes"})
+    assert result["step_id"] == "wifi" and result["description_placeholders"] == {"device": "Feeder"}
+    result = await flows.async_configure(result["flow_id"], {"ssid": "Home", "wifi_password": "x"})
+    assert result["type"] == "create_entry" and result["data"]["repair_scenes"] is False
 
 
 async def test_expired_trial_warns_before_it_is_needed(world):
@@ -562,7 +581,7 @@ async def test_existing_sign_in_is_enough_if_tuya_allows_it(world, m_path, new_i
     w = world
     w.servers.return_id = new_id
     w.servers.sharing_allows = {"paring": m_path, "scene": m_path}
-    result = await add_entry(w, "existing")
+    result = await add_entry(w, project=False)
     assert result["type"] == "create_entry" and "access_secret" not in result["data"]
     await remove(w)
     await run_readd(w)
@@ -577,8 +596,9 @@ async def test_existing_sign_in_is_enough_if_tuya_allows_it(world, m_path, new_i
 async def test_setup_says_what_the_existing_sign_in_cannot_do(world, allows, refused):
     world.servers.sharing_allows = allows
     before = json.dumps(world.servers.scenes)
-    result = await add_entry(world, "existing")
+    result = await add_entry(world, project=False)
     reason = result["description_placeholders"]["reason"]
-    assert result["errors"] == {"base": "tuya"} and "uri path invalid (code 1108)" in reason
+    assert result["type"] == "menu" and "uri path invalid (code 1108)" in reason
+    assert ("without_scenes" in result["menu_options"]) == ("paring" in allows)
     assert all(r in reason for r in refused)
     assert json.dumps(world.servers.scenes) == before

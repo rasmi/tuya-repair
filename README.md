@@ -25,20 +25,18 @@ Do this while the device is working and visible in Home Assistant's Tuya integra
    [![Add the integration](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=tuya_repair)
 
    Or go to Settings > Devices & services > Add integration > Tuya Repair.
-4. Choose "Use the Tuya integration's sign-in", then the device, and enter your 2.4 GHz WiFi
-   details.
+4. Choose the device if asked, then enter the WiFi it uses.
 
 Without HACS, copy `custom_components/tuya_repair` to `/config/custom_components/` and restart
 instead of steps 1 and 2.
 
-Setup asks Tuya for an unused pairing token and reads your scenes. It changes nothing.
-
-- If it saves, that sign-in can get a token and read scenes. Press **Test scene repair** next.
-- If it says "Tuya said no", the message lists what was refused. Copy it before closing.
+Before asking for your WiFi, setup asks Tuya for an unused pairing token and reads your scenes.
+It changes nothing. If it saves, press **Test scene repair** next. If it says "Tuya said no",
+copy the reasons it lists.
 
 ## If Tuya refuses that sign-in
 
-"Use a Tuya cloud project" is the other choice:
+That screen then offers "Use a Tuya cloud project instead":
 
 1. Sign in at https://iot.tuya.com and create a project under Cloud. Set Development Method to
    "Smart Home" and pick the data center for the region of your Smart Life account.
@@ -73,8 +71,9 @@ paired by itself. Hold its setup button once and see whether the status changes.
 - Your WiFi password is kept in Home Assistant's own storage, and so is in its backups. So is
   the Access Secret, if you use a cloud project.
 - WiFi details are sent encrypted first. If the device ignores that, they are sent unencrypted
-  over Bluetooth for a few seconds. Turn off "Allow an unencrypted Bluetooth fallback" to
-  prevent that.
+  over Bluetooth for a few seconds. To prevent that, choose Reconfigure in the integration's
+  menu and turn off "Allow an unencrypted Bluetooth fallback". Automatic re-adding and scene
+  repair can be turned off there too.
 
 ## Tests
 
