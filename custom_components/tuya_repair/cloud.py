@@ -1,36 +1,42 @@
-"""The few Tuya cloud calls needed to put a device back on its account."""
+"""The Tuya cloud calls a repair needs, made with the Tuya integration's sign-in.
+
+The Tuya integration signs in with a user code and a QR code scan.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import hmac
-import json
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from aiohttp import ClientError, ClientSession
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant
+
+from .const import TUYA_DOMAIN
+
+try:
+    from tuya_sharing.exceptions import ApiRequestException
+except ImportError:  # older versions return the refusal instead
+
+    class ApiRequestException(Exception):  # type: ignore[no-redef]
+        """Never raised by those versions."""
+
 
 SCENES = "/v2.0/cloud/scene/rule"
-EXPIRED = (28841002, 28841004)
-EXPLAIN = {
-    1004: "the Access Secret is wrong",
-    1106: "Tuya refused permission: wrong region, or this Smart Life account is not linked to the project",
-    2007: "the project only allows certain IP addresses",
-    2009: "the Access ID is wrong",
-    28841002: "the project's free trial has expired and needs renewing",
-    28841004: "the project's free quota is used up",
-    28841105: "the project has not been given access to this API",
-}
+PAIRING = "/v1.0/device/paring/token"
+# Tuya's library puts "m/" after the version in its paths, the documented calls do not.
+STYLES = ("", "m/")
+# Not a refusal, so trying the other style would tell nothing.
+NO_ANSWER = ("network", "not_ready")
 
 
 class CloudError(Exception):
     """Tuya refused a request."""
 
-    def __init__(self, code: int | str, message: str) -> None:
+    def __init__(self, code: str, message: str) -> None:
         """Keep the code so callers can react to it."""
-        super().__init__(f"{EXPLAIN.get(code, message) if isinstance(code, int) else message} (code {code})")
+        super().__init__(f"{message} (code {code})")
         self.code = code
 
 
@@ -39,141 +45,144 @@ class PairingToken:
     """A one-time permission for a device to join an account."""
 
     value: str = field(repr=False)
-    lookup: str = field(repr=False)
     auth_key: bytes | None = field(default=None, repr=False)
     auth_random: bytes | None = field(default=None, repr=False)
 
 
+@dataclass(frozen=True)
+class Device:
+    """A device on the account."""
+
+    id: str
+    uuid: str
+    name: str
+    product_id: str
+    home_id: str | None
+    codes: list[str]
+    sub: bool  # joins through a hub
+    online: bool
+    active_time: int
+
+
 class TuyaCloud:
-    """A signed client for Tuya's documented developer API."""
+    """Uses the Tuya integration's own signed-in client."""
 
-    def __init__(self, session: ClientSession, base: str, access_id: str, secret: str) -> None:
-        """Create the client."""
-        self._session, self._base = session, base
-        self._id, self._secret = access_id, secret
-        self._token = ""
-        self._expires = 0.0
+    def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
+        """Create the client for one entry of the Tuya integration."""
+        self._hass, self._entry_id = hass, entry_id
+        self._styles: dict[str, str] = {}
 
-    async def _send(self, method: str, path: str, body: Any, token: str) -> Any:
-        raw = (
-            json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode() if body is not None else b""
-        )
-        now = str(int(time.time() * 1000))
-        text = f"{self._id}{token}{now}{method}\n{hashlib.sha256(raw).hexdigest()}\n\n{path}"
-        headers = {
-            "client_id": self._id,
-            "t": now,
-            "sign_method": "HMAC-SHA256",
-            "sign": hmac.new(self._secret.encode(), text.encode(), hashlib.sha256).hexdigest().upper(),
-            "Content-Type": "application/json",
-        }
-        if token:
-            headers["access_token"] = token
+    @property
+    def manager(self) -> Any:
+        """The Tuya integration's device manager, looked up each time because it can reload."""
+        entry = self._hass.config_entries.async_get_entry(self._entry_id)
+        if entry is None or entry.domain != TUYA_DOMAIN or entry.state is not ConfigEntryState.LOADED:
+            raise CloudError("not_ready", "the Tuya integration is not running")
+        return entry.runtime_data.manager
+
+    async def _request(self, method: str, path: str, params: Any = None, body: Any = None) -> Any:
+        api = self.manager.customer_api
+        args = {"PUT": (path, body), "POST": (path, params, body)}.get(method, (path, params))
         try:
-            async with (
-                asyncio.timeout(20),
-                self._session.request(method, self._base + path, data=raw or None, headers=headers) as resp,
-            ):
-                answer = await resp.json(content_type=None)
-        except (ClientError, TimeoutError, ValueError) as err:
-            raise CloudError("network", f"could not reach Tuya: {err or type(err).__name__}") from err
-        if not isinstance(answer, dict) or not answer.get("success"):
-            answer = answer if isinstance(answer, dict) else {}
-            raise CloudError(answer.get("code", "unknown"), str(answer.get("msg", "no reason given")))
+            answer = await self._hass.async_add_executor_job(getattr(api, method.lower()), *args)
+        except ApiRequestException as err:
+            raise CloudError(str(err.error_code), str(err.error_message)) from err
+        except (OSError, ValueError) as err:
+            raise CloudError("network", f"could not reach Tuya: {type(err).__name__}") from err
+        if answer is None:
+            raise CloudError("http", "Tuya rejected the request outright")
+        if not answer.get("success"):
+            raise CloudError(str(answer.get("code", "unknown")), str(answer.get("msg", "no reason given")))
         return answer.get("result")
 
-    async def call(self, method: str, path: str, body: Any = None) -> Any:
-        """Make a request, signing in first when needed."""
-        for retry in (False, True):
-            if retry or time.monotonic() >= self._expires:
-                result = await self._send("GET", "/v1.0/token?grant_type=1", None, "")
-                self._token = result["access_token"]
-                self._expires = time.monotonic() + result["expire_time"] - 60
+    async def call(self, method: str, path: str, params: Any = None, body: Any = None) -> Any:
+        """Make one of the documented calls, in whichever path style Tuya accepts."""
+        version, _, rest = path.lstrip("/").partition("/")
+        kind = rest.split("/")[1]
+        refusal: CloudError | None = None
+        for style in (self._styles[kind],) if kind in self._styles else STYLES:
             try:
-                return await self._send(method, path, body, self._token)
+                result = await self._request(method, f"/{version}/{style}{rest}", params, body)
             except CloudError as err:
-                if retry or err.code not in (1010, 1011):  # sign-in expired early
+                if err.code in NO_ANSWER:
                     raise
-        raise AssertionError
+                refusal = refusal or err
+            else:
+                self._styles[kind] = style
+                return result
+        assert refusal
+        raise refusal
 
-    async def device(self, device_id: str) -> dict[str, Any]:
-        """Details of a device that is on the account."""
-        return await self.call("GET", f"/v1.0/devices/{device_id}")
+    async def homes(self) -> list[str]:
+        """IDs of the account's homes."""
+        return [str(h["ownerId"]) for h in await self._request("GET", "/v1.0/m/life/users/homes") or []]
 
-    async def pairing_token(
-        self, uid: str, home_id: str | None, time_zone: str, uuid: str | None
-    ) -> PairingToken:
+    async def devices(self) -> list[Device]:
+        """Every device, from the calls the Tuya integration itself uses."""
+        found = []
+        for home_id in await self.homes():
+            listed = await self._request("GET", "/v1.0/m/life/ha/home/devices", {"homeId": home_id})
+            found += [_device(raw, home_id) for raw in listed or []]
+        return found
+
+    async def pairing_token(self, home_id: str | None, time_zone: str, uuid: str | None) -> PairingToken:
         """Ask for a token, with the Bluetooth key when Tuya will give one."""
-        body: dict[str, Any] = {"uid": uid, "time_zone_id": time_zone}
+        body: dict[str, Any] = {"uid": self.manager.customer_api.token_info.uid, "time_zone_id": time_zone}
         if home_id:
             body["home_id"] = home_id
         result = None
         if uuid:
             try:
                 result = await self.call(
-                    "POST",
-                    "/v1.0/device/paring/token",
-                    {**body, "paring_type": "BLE", "extension": {"uuid": uuid}},
+                    "POST", PAIRING, None, {**body, "paring_type": "BLE", "extension": {"uuid": uuid}}
                 )
             except CloudError as err:
-                if err.code == "network" or err.code in EXPIRED:
+                if err.code in NO_ANSWER:
                     raise
         if result is None:
-            result = await self.call("POST", "/v1.0/device/paring/token", {**body, "paring_type": "EZ"})
+            result = await self.call("POST", PAIRING, None, {**body, "paring_type": "EZ"})
         extra = result.get("extension") or {}
         return PairingToken(
             value=result["region"] + result["token"] + result["secret"],
-            lookup=result["token"],
             auth_key=_hex16(extra.get("encrypt_key")),
             auth_random=_hex16(extra.get("random")),
         )
 
     async def wait_for_device(
-        self, token: PairingToken, timeout: float, interval: float = 3, uuid: str | None = None
-    ) -> str:
-        """Wait until the device has joined the account. Returns its ID."""
+        self, timeout: float, uuid: str | None, before: set[str], interval: float = 5
+    ) -> Device:
+        """Wait until the device is on the account again."""
+        started = time.time() - 120  # allows for a clock that is a little off
         deadline = time.monotonic() + timeout
         while True:
             try:
-                result = await self.call("GET", f"/v1.0/device/paring/tokens/{token.lookup}") or {}
-            except CloudError as err:
-                # The device may well have joined, so one bad reply is no reason to give up.
-                if err.code in EXPIRED or time.monotonic() >= deadline:
-                    raise
-                result = {}
-            if joined := result.get("success"):
-                return joined[0]["device_id"]
-            if failed := result.get("failed"):
-                raise CloudError(
-                    failed[0].get("code", "unknown"), str(failed[0].get("msg", "device rejected"))
-                )
+                for device in await self.devices():
+                    ours = device.uuid == uuid if uuid else device.id not in before
+                    if ours and device.active_time >= started:
+                        return device
+            except CloudError:
+                pass  # it may well have joined, so one bad reply is no reason to give up
             if time.monotonic() >= deadline:
-                raise CloudError(
-                    "timeout", "the device did not come online; check the WiFi name and password"
-                )
+                raise CloudError("timeout", "it did not come online; check the WiFi name and password")
             await asyncio.sleep(interval)
 
-    async def find_device(self, uid: str, uuid: str) -> str | None:
-        """The current ID of a device, from the hardware ID that never changes."""
-        devices = await self.call("GET", f"/v1.0/users/{uid}/devices")
-        return next((d["id"] for d in devices or [] if d.get("uuid") == uuid), None)
-
-    async def scene_list(self, home_id: str) -> list[dict[str, Any]]:
-        """Every automation and tap-to-run scene in the home, without details."""
+    async def scene_list(self) -> list[dict[str, Any]]:
+        """Every automation and tap-to-run scene, without details."""
         found: dict[str, dict[str, Any]] = {}
-        for kind in ("automation", "scene"):
-            for page in range(1, 11):
-                result = await self.call(
-                    "GET", f"{SCENES}?page_no={page}&page_size=50&space_id={home_id}&type={kind}"
-                )
-                found |= {item["id"]: item for item in (result or {}).get("list") or []}
-                if not (result or {}).get("has_more"):
-                    break
+        for home_id in await self.homes():
+            for kind in ("automation", "scene"):
+                for page in range(1, 11):
+                    result = await self.call(
+                        "GET", SCENES, {"space_id": home_id, "type": kind, "page_no": page, "page_size": 50}
+                    )
+                    found |= {item["id"]: item for item in (result or {}).get("list") or []}
+                    if not (result or {}).get("has_more"):
+                        break
         return list(found.values())
 
-    async def scenes(self, home_id: str) -> list[dict[str, Any]]:
-        """Every routine in the home, in full."""
-        return [await self.scene(item["id"]) for item in await self.scene_list(home_id)]
+    async def scenes(self) -> list[dict[str, Any]]:
+        """Every routine, in full."""
+        return [await self.scene(item["id"]) for item in await self.scene_list()]
 
     async def scene(self, rule_id: str) -> dict[str, Any]:
         """One routine."""
@@ -184,19 +193,33 @@ class TuyaCloud:
 
     async def create_scene(self, rule: dict[str, Any]) -> str:
         """Create a routine. Returns its ID."""
-        return (await self.call("POST", SCENES, _scene_body(rule)))["id"]
+        return (await self.call("POST", SCENES, None, _scene_body(rule)))["id"]
 
     async def update_scene(self, rule: dict[str, Any]) -> None:
         """Replace a routine."""
-        await self.call("PUT", f"{SCENES}/{rule['id']}", _scene_body(rule))
+        await self.call("PUT", f"{SCENES}/{rule['id']}", None, _scene_body(rule))
 
     async def set_scene_enabled(self, rule: dict[str, Any], enabled: bool) -> None:
         """Switch an automation on or off."""
-        await self.call("PUT", f"{SCENES}/state", {"ids": rule["id"], "is_enable": enabled})
+        await self.call("PUT", f"{SCENES}/state", None, {"ids": rule["id"], "is_enable": enabled})
 
     async def delete_scene(self, home_id: str, rule_id: str) -> None:
         """Delete a routine."""
-        await self.call("DELETE", f"{SCENES}?ids={rule_id}&space_id={home_id}")
+        await self.call("DELETE", SCENES, {"ids": rule_id, "space_id": home_id})
+
+
+def _device(raw: dict[str, Any], home_id: str) -> Device:
+    return Device(
+        id=raw["id"],
+        uuid=raw.get("uuid") or raw["id"],
+        name=raw.get("name") or "Tuya device",
+        product_id=raw.get("product_id") or "",
+        home_id=home_id,
+        codes=sorted({s["code"] for s in raw.get("status") or [] if "code" in s}),
+        sub=bool(raw.get("sub")),
+        online=bool(raw.get("online")),
+        active_time=raw.get("active_time") or 0,
+    )
 
 
 def _scene_body(rule: dict[str, Any]) -> dict[str, Any]:

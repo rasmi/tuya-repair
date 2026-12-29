@@ -1,12 +1,15 @@
-"""Watches for the reset device over Bluetooth and runs the re-add."""
+"""Watches every device on the account, adds removed ones back, and repairs scenes."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
 from bleak import BleakClient
@@ -14,369 +17,600 @@ from bleak_retry_connector import establish_connection
 from homeassistant.components import bluetooth, persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import issue_registry as ir
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 
 from . import const as c
 from .ble import SetupError, async_send_wifi
-from .cloud import EXPIRED, CloudError, PairingToken, TuyaCloud
-from .protocol import SERVICE_A201, SERVICE_FD50, parse_advertisement
-from .scenes import async_repair_scenes, async_test_scenes, scenes_using, with_id
-from .sharing import SharingCloud
+from .cloud import CloudError, Device, TuyaCloud
+from .protocol import SERVICE_A201, SERVICE_FD50, Advertisement, parse_advertisement
+from .scenes import async_repair_scenes, async_test_scenes, device_codes, ids_in, revived, with_id
 
 _LOGGER = logging.getLogger(__name__)
 
 CHECK_EVERY = timedelta(seconds=30)
-SAVE_EVERY = timedelta(hours=6)
+REFRESH_EVERY = timedelta(hours=6)
 # Long enough that a phone can finish pairing first if someone is doing that.
 SETTLE = 120
 STALE = 90
 RETRY_AFTER = (300, 900, 3600)
 REPAIR_TRIES = 8
-MISSING_EVERY = 600
 JOIN_TIMEOUT = 240  # the token lasts 300
+LOG_LENGTH = 200
 
 
-def make_cloud(hass: HomeAssistant, data: dict[str, Any]) -> TuyaCloud:
-    """The client for whichever sign-in the owner chose."""
-    if entry_id := data.get(c.CONF_TUYA_ENTRY):
-        return SharingCloud(hass, entry_id, data.get(c.CONF_STYLE, ""))
-    return TuyaCloud(
-        async_get_clientsession(hass),
-        c.REGIONS[data[c.CONF_REGION]],
-        data[c.CONF_ACCESS_ID],
-        data[c.CONF_ACCESS_SECRET],
-    )
+@dataclass
+class Waiting:
+    """A device that is asking to be paired."""
+
+    key: str  # its hardware ID, or its Bluetooth address if that can't be read
+    uuid: str | None
+    name: str
+    home_id: str | None
+    known: bool
+    info: bluetooth.BluetoothServiceInfoBleak
+    since: float
 
 
-class ReaddManager:
-    """Everything for one device."""
+class RepairManager:
+    """Everything for one Tuya account."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Set up without starting."""
         self.hass, self.entry = hass, entry
-        self.cloud = make_cloud(hass, dict(entry.data))
+        self.settings: dict[str, Any] = {**entry.data, **entry.options}
+        self.cloud = TuyaCloud(hass, self.settings[c.CONF_TUYA_ENTRY])
         self.status = "watching"
         self.detail: str | None = None
+        self.waiting: dict[str, Waiting] = {}
+        self.saved: dict[str, Any] = {}
+        self.current: dict[str, Device] = {}  # by Tuya ID
+        self.rules: list[dict[str, Any]] = []  # scenes as Tuya has them now
+        self.refused: dict[str, str] = {}
+        self.checked: float | None = None
         self._store = self.store(hass, entry)
-        self._saved: dict[str, Any] = {}
         self._listeners: set[Callable[[], None]] = set()
         self._lock = asyncio.Lock()
-        self._ready: bluetooth.BluetoothServiceInfoBleak | None = None
-        self._ready_since = 0.0
-        self._ignore_before = 0.0
-        self._failures = 0
-        self._not_before = 0.0
+        self._ignore_before: dict[str, float] = {}
+        self._failures: dict[str, int] = {}
+        self._not_before: dict[str, float] = {}
+        self._asked: set[str] = set()
         self._repair_at = 0.0
-        self._look_up_at = 0.0
+        self._tuya_ids: frozenset[str] | None = None
 
     @staticmethod
     def store(hass: HomeAssistant, entry: ConfigEntry) -> Store[dict[str, Any]]:
-        """Where the saved routines live."""
-        return Store(hass, 1, f"{c.DOMAIN}.{entry.entry_id}")
+        """Where known devices, saved scenes and the log live."""
+        return Store(hass, 2, f"{c.DOMAIN}.{entry.entry_id}")
 
     @property
-    def saved(self) -> dict[str, Any]:
-        """The saved routines, and any repair in progress."""
-        return self._saved
-
-    @property
-    def last_seen(self) -> str | None:
-        """Address of the device, if it is currently asking to be paired."""
-        return self._ready.address if self._ready else None
+    def devices(self) -> dict[str, dict[str, Any]]:
+        """Every device seen on the account so far, by hardware ID."""
+        return self.saved["devices"]
 
     @callback
     def listen(self, listener: Callable[[], None]) -> Callable[[], None]:
-        """Call back whenever the status changes."""
+        """Call back whenever something changes."""
         self._listeners.add(listener)
         return lambda: self._listeners.discard(listener)
 
     @callback
-    def _set(self, status: str, detail: str | None = None) -> None:
-        self.status, self.detail = status, detail
+    def _changed(self) -> None:
         for listener in list(self._listeners):
             listener()
 
+    @callback
+    def _set(self, status: str, detail: str | None = None) -> None:
+        self.status, self.detail = status, detail
+        self._changed()
+
+    @callback
+    def _log(self, text: str, ok: bool = True) -> None:
+        self.saved["log"] = [{"time": time.time(), "text": text, "ok": ok}, *self.saved["log"]][:LOG_LENGTH]
+        self._changed()
+
+    @callback
+    def _notify(self, key: str, text: str) -> None:
+        persistent_notification.async_create(
+            self.hass,
+            f"{text}\n\n[Open Tuya Repair](/{c.PANEL_URL})",
+            "Tuya Repair",
+            f"{c.DOMAIN}_{self.entry.entry_id}_{key}",
+        )
+
     async def async_start(self) -> None:
         """Load what was saved and begin watching."""
-        self._saved = await self._store.async_load() or {}
+        self.saved = await self._store.async_load() or {
+            "devices": {},  # hardware ID: what is known about it
+            "scenes": {},  # scene ID: how it was when all its devices worked
+            "jobs": [],  # scene repairs that aren't finished
+            "allowed": [],  # unknown devices the owner said are theirs
+            "log": [],  # newest first
+        }
         for uuid in (SERVICE_FD50, SERVICE_A201):
             self.entry.async_on_unload(
                 bluetooth.async_register_callback(
                     self.hass,
-                    self._on_advert,
+                    lambda _info, _change: None,  # the list is polled, this keeps scanning active
                     bluetooth.BluetoothCallbackMatcher(service_data_uuid=uuid, connectable=True),
                     bluetooth.BluetoothScanningMode.ACTIVE,
                 )
             )
         self.entry.async_on_unload(async_track_time_interval(self.hass, self._check, CHECK_EVERY))
-        self.entry.async_on_unload(async_track_time_interval(self.hass, self._save, SAVE_EVERY))
-        self.entry.async_create_background_task(self.hass, self._save(), "tuya_repair first save")
+        self.entry.async_on_unload(async_track_time_interval(self.hass, self.async_refresh, REFRESH_EVERY))
+        self.entry.async_create_background_task(self.hass, self.async_refresh(), "tuya_repair first look")
 
-    @callback
-    def _on_advert(self, info: bluetooth.BluetoothServiceInfoBleak, _change: Any) -> None:
-        if self._ready is None and self._is_ours(info):
-            self._look()
+    # What Bluetooth can see
 
-    def _is_ours(self, info: bluetooth.BluetoothServiceInfoBleak) -> bool:
-        """Whether this is our device, and it is asking to be paired."""
-        advert = parse_advertisement(info.service_data, info.manufacturer_data)
-        data = self.entry.data
-        return bool(
-            advert and not advert.bound and advert.matches(data[c.CONF_PRODUCT_ID], data.get(c.CONF_UUID))
-        )
+    def _identify(self, advert: Advertisement) -> str | None:
+        """The hardware ID of a waiting device."""
+        if advert.uuid:
+            return advert.uuid
+        # Without a readable ID, only a lone removed device of the same product will do.
+        same = [
+            uuid
+            for uuid, d in self.devices.items()
+            if d["removed"] and d["product_id"] and d["product_id"] == advert.product_id
+        ]
+        return same[0] if len(same) == 1 else None
 
     @callback
     def _look(self) -> None:
-        """Refresh what Bluetooth can see.
+        """Refresh the list of devices asking to be paired.
 
         Home Assistant only announces adverts that change, and a waiting device
         repeats the same one, so the current list is what shows it is still there.
         """
         now = time.monotonic()
-        found = next(
-            (
-                info
-                for info in bluetooth.async_discovered_service_info(self.hass, connectable=True)
-                if info.time > max(now - STALE, self._ignore_before) and self._is_ours(info)
-            ),
-            None,
-        )
-        if found:
-            self._saved["missing"] = True
-            if self._ready is None:
-                self._ready_since = now
-        self._ready = found
-        if found and self.status == "watching":
+        found: dict[str, Waiting] = {}
+        for info in bluetooth.async_discovered_service_info(self.hass, connectable=True):
+            advert = parse_advertisement(info.service_data, info.manufacturer_data)
+            if advert is None or advert.bound:
+                continue
+            uuid = self._identify(advert)
+            key = uuid or info.address
+            if info.time <= max(now - STALE, self._ignore_before.get(key, 0)):
+                continue
+            record = self.devices.get(key)
+            found[key] = Waiting(
+                key=key,
+                uuid=uuid,
+                name=record["name"] if record else "New Tuya device",
+                home_id=record["home_id"] if record else None,
+                known=record is not None,
+                info=info,
+                since=self.waiting[key].since if key in self.waiting else now,
+            )
+        changed = found.keys() != self.waiting.keys()
+        self.waiting = found
+        for device in found.values():
+            # A device that was never on this account could be a neighbour's, and
+            # adding it means giving it the WiFi password. So the owner decides.
+            if not self._may_add(device) and not device.known and now - device.since >= SETTLE:
+                if device.key not in self._asked:
+                    self._asked.add(device.key)
+                    self._notify(
+                        f"nearby_{device.key}", "A Tuya device nearby is in pairing mode. Is it yours?"
+                    )
+        ours = any(self._may_add(w) for w in found.values())
+        if ours and self.status == "watching":
             self._set("ready_to_pair")
-        elif not found and self.status == "ready_to_pair":
+        elif not ours and self.status == "ready_to_pair":
             self._set("watching")
+        elif changed:
+            self._changed()
+
+    def _may_add(self, device: Waiting) -> bool:
+        """Whether to add it without being asked."""
+        if device.key in self.settings.get(c.CONF_EXCLUDED, []):
+            return False
+        return device.known or device.key in self.saved["allowed"]
+
+    # The regular checks
+
+    def _tuya_changed(self) -> bool:
+        """Whether the Tuya integration gained or lost a device, which Tuya tells it at once."""
+        try:
+            ids = frozenset(self.cloud.manager.device_map)
+        except CloudError:
+            return False
+        before, self._tuya_ids = self._tuya_ids, ids
+        return before is not None and before != ids
 
     async def _check(self, _now: datetime) -> None:
         if self._lock.locked():
             return
         self._look()
+        if self._tuya_changed():
+            await self.async_refresh()
         now = time.monotonic()
-        if (
-            self._ready
-            and self.entry.data[c.CONF_AUTO]
-            and now - self._ready_since >= SETTLE
-            and now >= self._not_before
-        ):
-            self.async_readd()
-        elif self._saved.get("repair") and now >= self._repair_at:
+        if self.saved["jobs"] and now >= self._repair_at:
             async with self._lock:
-                problems = await self._repair()
-            self._report(problems)
-        elif self._saved.get("missing") and not self._ready and now >= self._look_up_at:
-            self._look_up_at = now + MISSING_EVERY
-            await self._save()
+                await self._run_jobs()
+        if any(self._due(w, now) for w in self.waiting.values()):
+            self.entry.async_create_background_task(self.hass, self._readd_due(), "tuya_repair re-add")
 
-    @callback
-    def async_readd(self) -> asyncio.Task[None]:
-        """Start re-adding, tied to the life of this entry."""
-        return self.entry.async_create_background_task(self.hass, self._readd(), "tuya_repair")
+    def _due(self, device: Waiting, now: float) -> bool:
+        return (
+            self._may_add(device)
+            and now - device.since >= SETTLE
+            and now >= self._not_before.get(device.key, 0)
+            and bool(self.settings[c.CONF_SSID])
+        )
 
-    async def _save(self, _now: datetime | None = None) -> None:
-        """Remember what depends on the device while it is healthy."""
-        data = self.entry.data
-        tuya_id = data[c.CONF_TUYA_ID]
-        if self._lock.locked() or self.last_seen:
-            return
-        home = data.get(c.CONF_HOME_ID)
-        try:
-            # Raises if Tuya has dropped the device, which leaves the saved
-            # routines as they were when they still included it.
-            await self.cloud.device(tuya_id)
-            if self._saved.get("missing"):
-                await self._returned(tuya_id)  # under the same ID
-                return
-            if home and data[c.CONF_REPAIR_SCENES] and not self._saved.get("repair"):
-                self._saved["scenes"] = scenes_using(await self.cloud.scenes(home), tuya_id)
-        except CloudError as err:
-            _LOGGER.debug("Routines not saved: %s", err)
-            if await self._came_back_another_way(tuya_id):
-                return
-        try:
-            await self._token()
-        except CloudError as err:
-            self._report_cloud(err)
-        else:
-            ir.async_delete_issue(self.hass, c.DOMAIN, f"cloud_{self.entry.entry_id}")
-        await self._store.async_save(self._saved)
-
-    async def _came_back_another_way(self, old_id: str) -> bool:
-        """Notice a re-add done with the phone, or one that finished late."""
-        data = self.entry.data
-        if not data.get(c.CONF_UUID):
-            return False
-        try:
-            new_id = await self.cloud.find_device(data[c.CONF_UID], data[c.CONF_UUID])
-        except CloudError:
-            return False
-        if new_id is None:
-            self._saved["missing"] = True
-        if new_id is None or new_id == old_id:
-            return False
-        await self._returned(new_id)
-        return True
-
-    async def _returned(self, new_id: str) -> None:
-        """The device is back without this integration having finished a re-add."""
+    async def async_refresh(self, _now: datetime | None = None) -> None:
+        """Compare the account with what was there before."""
         if self._lock.locked():
             return
         async with self._lock:
-            self._failures, self._not_before = 0, 0.0
-            problems = await self._adopt(new_id)
-        self._report(problems)
-
-    async def async_test(self) -> None:
-        """Check on the owner's request that routines can be repaired."""
-        data = self.entry.data
-        if not data.get(c.CONF_HOME_ID):
-            text = "Tuya did not say which home this device is in, so routines can't be repaired."
-        else:
+            self._tuya_changed()  # from here on, any difference is new
+            refused: dict[str, str] = {}
             try:
-                await self.cloud.device(data[c.CONF_TUYA_ID])
-                rules = scenes_using(await self.cloud.scenes(data[c.CONF_HOME_ID]), data[c.CONF_TUYA_ID])
-                text = await async_test_scenes(self.cloud, data[c.CONF_HOME_ID], rules, data[c.CONF_TUYA_ID])
+                await self._compare(refused)
             except CloudError as err:
-                text = (
-                    f"Tuya refused the scene test: {err}. "
-                    "If a scene called “Tuya Repair test” is in Smart Life, delete it."
-                )
-        persistent_notification.async_create(
-            self.hass, text, "Scene repair test", f"{c.DOMAIN}_{self.entry.entry_id}_test"
-        )
+                refused["devices"] = f"Listing devices: {err}"
+            else:
+                self.checked = time.time()
+                try:
+                    # Never used. It shows early if Tuya stops allowing re-adds.
+                    home = next((d.home_id for d in self.current.values()), None)
+                    uuid = next((d.uuid for d in self.current.values()), None)
+                    await self.cloud.pairing_token(home, self.hass.config.time_zone, uuid)
+                except CloudError as err:
+                    refused["token"] = f"Adding devices: {err}"
+            for what, reason in refused.items():
+                if self.refused.get(what) != reason:
+                    self._log(f"Not allowed by Tuya. {reason}", ok=False)
+            self.refused = refused
+            await self._store.async_save(self.saved)
+        self._changed()
 
-    async def _token(self) -> PairingToken:
-        data = self.entry.data
-        return await self.cloud.pairing_token(
-            data[c.CONF_UID], data.get(c.CONF_HOME_ID), self.hass.config.time_zone, data.get(c.CONF_UUID)
-        )
+    async def _compare(self, refused: dict[str, str]) -> None:
+        devices = await self.cloud.devices()
+        self.current = {d.id: d for d in devices}
+        present = {d.uuid for d in devices}
+        returned = []
+        for device in devices:
+            record = self.devices.get(device.uuid)
+            if record and (record["removed"] or record["id"] != device.id):
+                returned.append(device)
+            else:
+                self._remember(device)
+        for uuid, record in self.devices.items():
+            if uuid not in present and not record["removed"]:
+                record["removed"] = True
+                self._log(f"{record['name']} was removed from Tuya.", ok=False)
+        try:
+            self.rules = await self.cloud.scenes()
+        except CloudError as err:
+            refused["scenes"] = f"Reading routines: {err}"
+        else:
+            # A device that just came back counts too: its scenes are not repaired yet.
+            working = self.current.keys() - {d.id for d in returned}
+            gone = {r["id"] for r in self.devices.values()} - working
+            before = self.saved["scenes"]
+            self.saved["scenes"] = {i: r for i, r in before.items() if ids_in(r) & gone}
+            for rule in self.rules:
+                self.saved["scenes"].setdefault(rule["id"], revived(rule))
+        for device in returned:
+            await self._returned(device, ours=False)
+        if self.settings[c.CONF_REPAIR_SCENES] and "scenes" not in refused:
+            await self._fix_old_ids()
 
     @callback
-    def _report_cloud(self, err: CloudError) -> None:
-        """Warn before the access is needed, not after a failed re-add."""
-        _LOGGER.warning("Tuya cloud check failed: %s", err)
-        if err.code in EXPIRED or err.code in (1004, 1106, 2009, 28841105):
-            ir.async_create_issue(
-                self.hass,
-                c.DOMAIN,
-                f"cloud_{self.entry.entry_id}",
-                is_fixable=False,
-                severity=ir.IssueSeverity.ERROR,
-                learn_more_url="https://iot.tuya.com",
-                translation_key="cloud_access",
-                translation_placeholders={"reason": str(err), "device": self.entry.title},
-            )
+    def _remember(self, device: Device) -> None:
+        old = self.devices.get(device.uuid, {})
+        old_ids = set(old.get("old_ids", [])) | ({old["id"]} if old else set())
+        self.devices[device.uuid] = {
+            "id": device.id,
+            "old_ids": sorted(old_ids - {device.id}),
+            "name": device.name,
+            "product_id": device.product_id,
+            "home_id": device.home_id,
+            "sub": device.sub,
+            "removed": False,
+        }
 
-    async def _connect(self, on_disconnect: Callable[[BleakClient], None]) -> BleakClient:
-        assert self._ready
-        device = bluetooth.async_ble_device_from_address(self.hass, self._ready.address, connectable=True)
-        if device is None:
+    async def _fix_old_ids(self) -> None:
+        """Repair scenes that still name an ID a device had earlier."""
+        in_use = {i for rule in self.rules for i in device_codes(rule)} - self.current.keys()
+        busy = {job["old_id"] for job in self.saved["jobs"]}
+        for record in self.devices.values():
+            for old_id in in_use.intersection(record["old_ids"]) - busy:
+                if not record["removed"]:
+                    self._add_job(record["name"], old_id, record["id"], self._rules_with(old_id))
+        if self.saved["jobs"]:
+            await self._run_jobs()
+
+    def _rules_with(self, device_id: str) -> list[dict[str, Any]]:
+        return [revived(rule) for rule in self.rules if device_id in ids_in(rule)]
+
+    # Putting a device back
+
+    async def async_readd(self, key: str) -> None:
+        """Add one device now, because the owner asked."""
+        if self._lock.locked():
+            raise HomeAssistantError("Another repair is running. Try again in a minute.")
+        async with self._lock:
+            self._look()
+            if (device := self.waiting.get(key)) is None:
+                raise HomeAssistantError(
+                    "The device is not in pairing mode. Hold its setup button until the light blinks, "
+                    "then try again."
+                )
+            if not self.settings[c.CONF_SSID]:
+                raise HomeAssistantError(
+                    "No WiFi set. Enter it under Settings > Devices & services > Tuya Repair > Configure."
+                )
+            if not device.known and key not in self.saved["allowed"]:
+                self.saved["allowed"].append(key)
+            if reason := await self._try(device):
+                raise HomeAssistantError(f"{device.name} could not be added: {reason}")
+
+    async def async_readd_all(self) -> None:
+        """Add every waiting device that isn't excluded, without the usual delay."""
+        self._look()
+        for device in [w for w in self.waiting.values() if self._may_add(w)]:
+            await self.async_readd(device.key)
+
+    async def _readd_due(self) -> None:
+        if self._lock.locked():
+            return
+        async with self._lock:
+            self._look()
+            for device in list(self.waiting.values()):
+                if self._due(device, time.monotonic()):
+                    await self._try(device)
+
+    async def _try(self, device: Waiting) -> str | None:
+        """Add a device. Returns why it failed, if it did."""
+        try:
+            await self._pair(device)
+        except (CloudError, SetupError) as err:
+            reason = str(err)
+        except Exception:
+            _LOGGER.exception("Unexpected error while adding a device")
+            reason = "an unexpected error, see Home Assistant's log"
+        else:
+            self._failures.pop(device.key, None)
+            self._ignore_before[device.key] = time.monotonic()
+            self.waiting.pop(device.key, None)
+            return None
+        failures = self._failures.get(device.key, 0)
+        self._failures[device.key] = failures + 1
+        self._not_before[device.key] = time.monotonic() + RETRY_AFTER[min(failures, len(RETRY_AFTER) - 1)]
+        text = f"{device.name} could not be added back: {reason}."
+        self._log(text, ok=False)
+        self._set("failed", text)
+        self._notify(
+            device.key,
+            f"{text}\n\nHome Assistant will try again while the device is in pairing mode.",
+        )
+        await self._store.async_save(self.saved)
+        return reason
+
+    async def _pair(self, device: Waiting) -> None:
+        self._set("pairing", device.name)
+        before = {d.id for d in await self.cloud.devices()}
+        home_id = device.home_id or self._likely_home() or next(iter(await self.cloud.homes()), None)
+        token = await self.cloud.pairing_token(home_id, self.hass.config.time_zone, device.uuid)
+        method = await async_send_wifi(
+            partial(self._connect, device),
+            token,
+            self.settings[c.CONF_SSID],
+            self.settings[c.CONF_WIFI_PASSWORD],
+            device.uuid,
+            self.settings[c.CONF_ALLOW_PLAINTEXT],
+        )
+        self._set("joining", f"{device.name}: WiFi details sent ({method})")
+        joined = await self.cloud.wait_for_device(JOIN_TIMEOUT, device.uuid, before)
+        if device.key in self.saved["allowed"]:
+            self.saved["allowed"].remove(device.key)
+        self.current[joined.id] = joined
+        await self._returned(joined, ours=True)
+
+    def _likely_home(self) -> str | None:
+        """The home whose scenes are missing a device."""
+        broken = (r for r in self.rules if device_codes(r).keys() - self.current.keys())
+        return next((str(r["space_id"]) for r in broken if r.get("space_id")), None)
+
+    async def _connect(self, device: Waiting, on_disconnect: Callable[[BleakClient], None]) -> BleakClient:
+        ble_device = bluetooth.async_ble_device_from_address(self.hass, device.info.address, connectable=True)
+        if ble_device is None:
             raise SetupError("it went out of Bluetooth range")
         return await establish_connection(
-            BleakClient, device, self.entry.title, disconnected_callback=on_disconnect, max_attempts=3
+            BleakClient, ble_device, device.name, disconnected_callback=on_disconnect, max_attempts=3
         )
 
-    async def _readd(self) -> None:
-        if self._lock.locked():
+    async def _returned(self, device: Device, ours: bool) -> None:
+        """Use a device under its new ID from now on, and repair its scenes."""
+        record = self.devices.get(device.uuid)
+        self._remember(device)
+        self._log(f"{device.name} was added back to Tuya{'' if ours else ' outside Tuya Repair'}.")
+        if ours:
+            self._notify(device.uuid, f"{device.name} was removed from Tuya and is back.")
+        if not self.settings[c.CONF_REPAIR_SCENES]:
+            self._set("watching")
             return
+        if record:
+            rules = [r for r in self.saved["scenes"].values() if record["id"] in ids_in(r)]
+            self._add_job(device.name, record["id"], device.id, rules)
+        else:
+            # First seen while already removed, so only its functions can link it to a scene.
+            fits = [old_id for old_id, codes in self._missing().items() if codes <= set(device.codes)]
+            if len(fits) == 1:
+                self._add_job(device.name, fits[0], device.id, self._rules_with(fits[0]))
+        await self._run_jobs()
+
+    def _missing(self) -> dict[str, set[str]]:
+        """Devices that scenes use but that aren't on the account, with the functions used."""
+        found: dict[str, set[str]] = {}
+        for rule in self.rules:
+            for device_id, codes in device_codes(rule).items():
+                if device_id not in self.current:
+                    found.setdefault(device_id, set()).update(codes)
+        return found
+
+    # Repairing scenes
+
+    async def async_replace(self, old_id: str, new_id: str) -> None:
+        """Use another device in every scene that names a removed one, because the owner asked."""
+        if self._lock.locked():
+            raise HomeAssistantError("Another repair is running. Try again in a minute.")
         async with self._lock:
-            try:
-                problems = await self._run()
-            except (CloudError, SetupError) as err:
-                self._failed(str(err))
-            except Exception:
-                _LOGGER.exception("Unexpected error while re-adding")
-                self._failed("an unexpected error, see the log")
-            else:
-                self._failures, self._not_before = 0, 0.0
-                self._ready, self._ignore_before = None, time.monotonic()
-                self._report(problems)
+            if new_id not in self.current:
+                raise HomeAssistantError("That device is not on your Tuya account right now.")
+            self._add_job(self.current[new_id].name, old_id, new_id, self._rules_with(old_id))
+            if problems := await self._run_jobs():
+                raise HomeAssistantError(" ".join(problems))
 
     @callback
-    def _report(self, problems: list[str]) -> None:
-        self._set("watching", "; ".join(problems) or None)
-        text = f"{self.entry.title} was removed from Tuya and is back."
-        if problems:
-            text += "\n\n" + "\n".join(f"- {p}" for p in problems)
-        if self._saved.get("repair"):
-            text += "\n\nHome Assistant will try the unfinished routines again."
-        elif not problems and self._saved.get("scenes"):
-            text += " Its Smart Life routines are repaired."
-        persistent_notification.async_create(
-            self.hass, text, "Tuya device re-added", f"{c.DOMAIN}_{self.entry.entry_id}"
+    def _add_job(self, name: str, old_id: str, new_id: str, rules: list[Any]) -> None:
+        # A repair still open from last time carries on under the newest ID.
+        self.saved["jobs"] = [j for j in self.saved["jobs"] if old_id not in (j["new_id"], j["old_id"])]
+        self.saved["jobs"].append(
+            {"name": name, "old_id": old_id, "new_id": new_id, "rules": rules, "tries": 0}
         )
 
-    @callback
-    def _failed(self, reason: str) -> None:
-        self._saved["missing"] = True  # it may still have joined, just late
-        wait = RETRY_AFTER[min(self._failures, len(RETRY_AFTER) - 1)]
-        self._failures += 1
-        self._not_before = time.monotonic() + wait
-        _LOGGER.warning("Could not re-add %s: %s", self.entry.title, reason)
-        self._set("failed", reason)
-        persistent_notification.async_create(
-            self.hass,
-            f"{self.entry.title} could not be added back: {reason}.\n\n"
-            "Make sure it has been fed. Home Assistant keeps trying while it can see the device.",
-            "Tuya device needs attention",
-            f"{c.DOMAIN}_{self.entry.entry_id}",
-        )
-
-    async def _run(self) -> list[str]:
-        data = self.entry.data
-        self._look()
-        if self._ready is None:
-            raise SetupError("it is not asking to be paired over Bluetooth right now")
-        self._set("pairing")
-        token = await self._token()
-        method = await async_send_wifi(
-            self._connect,
-            token,
-            data[c.CONF_SSID],
-            data[c.CONF_WIFI_PASSWORD],
-            data.get(c.CONF_UUID),
-            data[c.CONF_ALLOW_PLAINTEXT],
-        )
-        self._set("joining", f"WiFi details sent ({method})")
-        new_id = await self.cloud.wait_for_device(token, JOIN_TIMEOUT, uuid=data.get(c.CONF_UUID))
-        return await self._adopt(new_id)
-
-    async def _adopt(self, new_id: str) -> list[str]:
-        """Watch the returned device from now on, and repair its routines."""
-        data = self.entry.data
-        old_id = data[c.CONF_TUYA_ID]
-        self._saved.pop("missing", None)
-        self._set("repairing")
+    async def _run_jobs(self) -> list[str]:
+        """Repair scenes until nothing is left to repair. Returns problems."""
         # Written down first, so a restart from here on finishes the job.
-        rules = self._saved.get("scenes")
-        if data[c.CONF_REPAIR_SCENES] and data.get(c.CONF_HOME_ID) and rules:
-            self._saved["repair"] = {"old_id": old_id, "new_id": new_id, "rules": rules, "tries": 0}
-            await self._store.async_save(self._saved)
-        self.hass.config_entries.async_update_entry(self.entry, data={**data, c.CONF_TUYA_ID: new_id})
-        return await self._repair()
-
-    async def _repair(self) -> list[str]:
-        """Repair what is left to repair. Returns problems."""
-        if not (job := self._saved.get("repair")):
-            return []
+        await self._store.async_save(self.saved)
+        all_problems: list[str] = []
+        for job in list(self.saved["jobs"]):
+            self._set("repairing", job["name"])
+            old_id, new_id = job["old_id"], job["new_id"]
+            try:
+                done, problems, again = await async_repair_scenes(self.cloud, job["rules"], old_id, new_id)
+            except CloudError as err:
+                done, problems, again = [], [f"Routines could not be read yet: {err}."], job["rules"]
+            for rule in job["rules"]:
+                self.saved["scenes"][rule["id"]] = rule
+            self.saved["scenes"] = {i: with_id(r, old_id, new_id) for i, r in self.saved["scenes"].items()}
+            job["rules"], job["tries"] = again, job["tries"] + 1
+            if not again or job["tries"] >= REPAIR_TRIES:
+                self.saved["jobs"].remove(job)
+            for name in done:
+                self._log(f"Routine “{name}” was repaired with {job['name']}.")
+            for problem in problems:
+                self._log(problem, ok=False)
+            if problems:
+                later = "\n\nHome Assistant will try again." if job in self.saved["jobs"] else ""
+                self._notify(f"scenes_{new_id}", "\n".join(f"- {p}" for p in problems) + later)
+            elif job["tries"] > 1:
+                persistent_notification.async_dismiss(
+                    self.hass, f"{c.DOMAIN}_{self.entry.entry_id}_scenes_{new_id}"
+                )
+            all_problems += problems
+        tries = max((job["tries"] for job in self.saved["jobs"]), default=1)
+        self._repair_at = time.monotonic() + RETRY_AFTER[min(tries, len(RETRY_AFTER)) - 1]
         try:
-            problems, again = await async_repair_scenes(
-                self.cloud, self.entry.data[c.CONF_HOME_ID], job["rules"], job["old_id"], job["new_id"]
-            )
+            self.rules = await self.cloud.scenes()
         except CloudError as err:
-            problems, again = [f"Smart Life routines could not be read yet: {err}."], job["rules"]
-        self._saved["scenes"] = [
-            with_id(rule, job["old_id"], job["new_id"]) for rule in self._saved["scenes"]
+            _LOGGER.debug("Routines not read again: %s", err)
+        await self._store.async_save(self.saved)
+        self._set("watching")
+        return all_problems
+
+    async def async_test(self) -> str:
+        """Check on the owner's request that scenes can be repaired."""
+        try:
+            text = await async_test_scenes(self.cloud, await self.cloud.scenes(), set(self.current))
+        except CloudError as err:
+            text = f"Test failed: {err}. If Smart Life shows a scene called “Tuya Repair test”, delete it."
+            self._log(text, ok=False)
+        else:
+            self._log(text)
+        await self._store.async_save(self.saved)
+        return text
+
+    # What the page shows
+
+    def _old_name(self, device_id: str) -> str | None:
+        """What Home Assistant called a device it has since deleted. It remembers for 30 days."""
+        for device in dr.async_get(self.hass).deleted_devices.values():
+            if (c.TUYA_DOMAIN, device_id) in device.identifiers and device.name_by_user:
+                return device.name_by_user
+        slugs = [
+            entity.entity_id.split(".", 1)[1]
+            for entity in er.async_get(self.hass).deleted_entities.values()
+            if entity.platform == c.TUYA_DOMAIN and entity.unique_id.startswith(f"tuya.{device_id}")
         ]
-        job["rules"], job["tries"] = again, job["tries"] + 1
-        self._repair_at = time.monotonic() + RETRY_AFTER[min(job["tries"], len(RETRY_AFTER)) - 1]
-        if not again or job["tries"] >= REPAIR_TRIES:
-            del self._saved["repair"]
-        await self._store.async_save(self._saved)
-        return problems
+        name = os.path.commonprefix(slugs).strip("_") if len(slugs) > 1 else ""
+        return name.replace("_", " ").capitalize() or None
+
+    def _online(self, device: Device) -> bool:
+        """The Tuya integration hears about this at once, so its word is fresher."""
+        try:
+            return bool(self.cloud.manager.device_map[device.id].online)
+        except (AttributeError, CloudError, KeyError):
+            return device.online
+
+    @callback
+    def state(self) -> dict[str, Any]:
+        """Everything the page shows."""
+        excluded = self.settings.get(c.CONF_EXCLUDED, [])
+        devices = []
+        states: dict[str, tuple[str, str]] = {}  # Tuya ID: name, state
+        for key, record in self.devices.items():
+            device = self.current.get(record["id"])
+            state = "removed" if record["removed"] or not device else "offline"
+            if device and state != "removed" and self._online(device):
+                state = "online"
+            states[record["id"]] = (record["name"], state)
+            for old_id in record["old_ids"]:
+                states.setdefault(old_id, (record["name"], "removed"))
+            devices.append(
+                {
+                    "key": key,
+                    "name": record["name"],
+                    "state": state,
+                    "waiting": key in self.waiting,
+                    "automatic": key not in excluded and not record["sub"],
+                    "sub": record["sub"],
+                }
+            )
+        missing = self._missing()
+        for device_id in missing.keys() - states.keys():
+            states[device_id] = (self._old_name(device_id) or "Unknown device", "removed")
+            devices.append(
+                {"key": None, "name": states[device_id][0], "state": "removed", "waiting": False}
+                | {"automatic": False, "sub": False}
+            )
+        order = ("removed", "offline", "online")
+        by_name = sorted(self.current.values(), key=lambda d: d.name.casefold())
+        return {
+            "status": self.status,
+            "detail": self.detail,
+            "checked": self.checked,
+            "refused": list(self.refused.values()),
+            "wifi": self.settings[c.CONF_SSID],
+            "devices": sorted(devices, key=lambda d: (order.index(d["state"]), d["name"].casefold())),
+            "nearby": [{"key": w.key, "signal": w.info.rssi} for w in self.waiting.values() if not w.known],
+            "routines": [
+                {
+                    "id": rule["id"],
+                    "name": rule.get("name") or "Unnamed",
+                    "type": rule.get("type"),
+                    "status": rule.get("status"),
+                    "devices": [
+                        {
+                            "id": device_id,
+                            "name": states.get(device_id, ("Unknown device", ""))[0],
+                            "state": states.get(device_id, ("", "removed"))[1],
+                            "fits": [
+                                {"id": d.id, "name": d.name}
+                                for d in by_name
+                                if device_id in missing and missing[device_id] <= set(d.codes)
+                            ],
+                        }
+                        for device_id in device_codes(rule)
+                    ],
+                }
+                for rule in sorted(self.rules, key=lambda r: str(r.get("name")).casefold())
+            ],
+            "log": self.saved["log"][:100],
+        }

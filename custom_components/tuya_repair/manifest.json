@@ -7,12 +7,15 @@
   "config_flow": true,
   "dependencies": [
     "bluetooth_adapters",
-    "tuya"
+    "http",
+    "panel_custom",
+    "tuya",
+    "websocket_api"
   ],
   "documentation": "https://github.com/rasmi/tuya-repair",
-  "integration_type": "device",
+  "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/rasmi/tuya-repair/issues",
   "requirements": [],
-  "version": "0.4.0"
+  "version": "0.5.0"
 }

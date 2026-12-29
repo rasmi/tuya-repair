@@ -248,6 +248,27 @@ def compress_uuid(uuid: str) -> bytes:
     return bytes(out) + b"\xff"
 
 
+def expand_uuid(raw: bytes) -> str | None:
+    """The device UUID behind its 16-byte form, or None if it is neither kind."""
+    plain = raw.rstrip(b"\0")
+    if plain and all(0x30 <= ch <= 0x7A for ch in plain):
+        return plain.decode("ascii")
+    if len(raw) != 16 or raw[15] != 0xFF:
+        return None
+    out = ""
+    for i in range(0, 15, 3):
+        bits = int.from_bytes(raw[i : i + 3], "big")
+        for shift in (18, 12, 6, 0):
+            digit = (bits >> shift) & 0x3F
+            if digit >= len(_BASE62):
+                return None
+            out += _BASE62[digit]
+    return out
+
+
+_BASE62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
 def _base62(ch: int) -> int:
     if 0x30 <= ch <= 0x39:
         return ch - 0x30
@@ -266,13 +287,10 @@ class Advertisement:
     bound: bool
     uuid_bytes: bytes | None
 
-    def matches(self, product_id: str, uuid: str | None) -> bool:
-        """Whether this is the configured device and not a similar one nearby."""
-        if self.product_id is not None and self.product_id != product_id:
-            return False
-        if uuid and self.uuid_bytes:
-            return self.uuid_bytes == compress_uuid(uuid)
-        return self.product_id is not None
+    @property
+    def uuid(self) -> str | None:
+        """The device's permanent hardware ID, as Tuya's cloud lists it."""
+        return expand_uuid(self.uuid_bytes) if self.uuid_bytes else None
 
 
 def parse_advertisement(

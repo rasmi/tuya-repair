@@ -2,85 +2,28 @@
   "title": "Tuya Repair",
   "config": {
     "step": {
-      "user": {
-        "title": "Which device keeps getting removed?",
-        "description": "Not in the list? Add it back in Smart Life once, then reload the Tuya integration and start again.",
-        "data": {
-          "device": "Device"
-        }
-      },
       "wifi": {
-        "title": "Which WiFi does {device} use?",
-        "description": "Tuya allows the repair. {device} forgets its WiFi when it's removed, so Home Assistant has to send it again over Bluetooth. This is sent encrypted if {device} supports that, and unencrypted for a few seconds if not.",
+        "title": "WiFi for your Tuya devices",
+        "description": "Sent to removed devices over Bluetooth so they can reconnect.",
         "data": {
           "ssid": "WiFi name (2.4 GHz)",
           "wifi_password": "WiFi password"
         }
       },
       "refused": {
-        "title": "Tuya said no",
-        "description": "This sign-in can't do everything {device} needs:\n\n{reason}\n\nPlease copy this message and send it to whoever is helping you.",
-        "menu_options": {
-          "ask_tuya": "Try again",
-          "without_scenes": "Continue without scene repair",
-          "project": "Use a Tuya cloud project instead"
-        }
-      },
-      "project": {
-        "title": "Use a Tuya cloud project",
-        "description": "The steps for creating one are in the README.",
-        "data": {
-          "access_id": "Tuya project Access ID",
-          "access_secret": "Tuya project Access Secret",
-          "region": "Tuya data center"
-        }
-      },
-      "reconfigure": {
-        "title": "Change settings",
-        "data": {
-          "access_id": "Tuya project Access ID",
-          "access_secret": "Tuya project Access Secret",
-          "region": "Tuya data center",
-          "ssid": "WiFi name (2.4 GHz)",
-          "wifi_password": "WiFi password",
-          "auto": "Re-add automatically",
-          "repair_scenes": "Also repair Smart Life scenes",
-          "allow_plaintext": "Allow an unencrypted Bluetooth fallback"
-        },
-        "data_description": {
-          "allow_plaintext": "Used only if the device ignores the encrypted method. Your WiFi password could then be picked up by someone recording Bluetooth nearby during those few seconds.",
-          "repair_scenes": "Scenes that were edited since they were last saved are left alone and reported to you."
-        }
+        "title": "Not allowed by Tuya",
+        "description": "{reason}\n\nTuya Repair can still show your devices."
       }
-    },
-    "error": {
-      "tuya": "Tuya said no: {reason}"
     },
     "abort": {
-      "already_configured": "This device is already being watched.",
-      "reconfigure_successful": "Saved.",
-      "no_devices": "No devices were found. Set up Home Assistant's Tuya integration first, and make sure it is running."
-    }
-  },
-  "selector": {
-    "region": {
-      "options": {
-        "us": "Western America",
-        "us-east": "Eastern America",
-        "eu": "Central Europe",
-        "eu-west": "Western Europe",
-        "in": "India",
-        "cn": "China"
-      }
+      "already_configured": "Tuya Repair is already set up.",
+      "no_tuya": "Set up the Tuya integration first."
     }
   },
   "entity": {
     "button": {
       "readd_now": {
         "name": "Re-add now"
-      },
-      "test_scenes": {
-        "name": "Test scene repair"
       }
     },
     "sensor": {
@@ -88,27 +31,42 @@
         "name": "Status",
         "state": {
           "watching": "Watching",
-          "ready_to_pair": "Asking to be paired",
+          "ready_to_pair": "Device in pairing mode",
           "pairing": "Pairing over Bluetooth",
           "joining": "Joining WiFi",
-          "repairing": "Repairing scenes",
+          "repairing": "Repairing routines",
           "failed": "Failed"
         },
         "state_attributes": {
           "detail": {
             "name": "Detail"
           },
-          "asking_to_pair_from": {
-            "name": "Seen over Bluetooth"
+          "removed": {
+            "name": "Removed devices"
+          },
+          "asking_to_be_paired": {
+            "name": "In pairing mode"
           }
         }
       }
     }
   },
-  "issues": {
-    "cloud_access": {
-      "title": "{device} can't be re-added automatically",
-      "description": "Tuya refused the last check: {reason}. If the free trial expired, renew it under Cloud, then Cloud Services on Tuya's developer site."
+  "options": {
+    "step": {
+      "init": {
+        "title": "Tuya Repair settings",
+        "data": {
+          "devices": "Add back automatically",
+          "ssid": "WiFi name (2.4 GHz)",
+          "wifi_password": "WiFi password",
+          "repair_scenes": "Repair routines",
+          "allow_plaintext": "Allow unencrypted Bluetooth setup"
+        },
+        "data_description": {
+          "devices": "New devices are included.",
+          "allow_plaintext": "Sends the WiFi password unencrypted to devices that don't support encrypted setup."
+        }
+      }
     }
   }
 }

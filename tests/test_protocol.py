@@ -2,7 +2,7 @@ import pytest
 
 from custom_components.tuya_repair import protocol as p
 
-from .fw import AUTH, PID, UUID, Firmware, cloud_keys
+from .fw import PID, UUID, Firmware, cloud_keys
 
 TOKEN = "AZabcdefghs3cr"
 SSID, PASSWORD = "Home Net ü", 'pä"ss\\word' + "x" * 40
@@ -21,10 +21,7 @@ def test_advert_identifies_the_reset_device(uuid):
     ad = p.parse_advertisement(service, maker)
     assert not ad.bound and ad.product_id == PID
     assert ad.uuid_bytes == p.compress_uuid(uuid)
-    assert ad.matches(PID, uuid)
-    assert ad.matches(PID, None)
-    assert not ad.matches(PID, "uuid0123456789abCDEX")
-    assert not ad.matches("anotherproduct00", None)
+    assert (ad.product_id, ad.uuid) == (PID, uuid)
 
 
 def test_advert_of_paired_device_says_bound():
@@ -95,3 +92,13 @@ def test_garbage_raises_cleanly(bad):
         s = p.Session()
         s.feed(bad)
         s.feed(b"\x03abc")
+
+
+@pytest.mark.parametrize("uuid", ["uuid0123456789abCDEF", "0123456789abcdef", "ZZZZzzzz0000AAAAaaaa"])
+def test_uuid_survives_the_short_form(uuid):
+    assert p.expand_uuid(p.compress_uuid(uuid)) == uuid
+
+
+def test_unreadable_uuid_is_refused():
+    assert p.expand_uuid(bytes(range(128, 144))) is None
+    assert p.expand_uuid(b"\xff" * 16) is None
