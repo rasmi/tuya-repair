@@ -13,10 +13,18 @@ allows that. Nobody seems to have published an answer to that, so setup finds ou
 
 Do this while the device is working and visible in Home Assistant's Tuya integration.
 
-1. In HACS, open the three-dot menu and choose Custom repositories. Paste
-   `https://github.com/rasmi/tuya-repair`, pick Integration, and add it.
-2. Search for Tuya Repair in HACS, download it, and restart Home Assistant.
-3. Go to Settings > Devices & services > Add integration > Tuya Repair.
+1. Add this repository to HACS, then download Tuya Repair:
+
+   [![Open this repository in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=rasmi&repository=tuya-repair&category=integration)
+
+   Or in HACS, open the three-dot menu, choose Custom repositories, paste
+   `https://github.com/rasmi/tuya-repair` and pick Integration.
+2. Restart Home Assistant.
+3. Add the integration:
+
+   [![Add the integration](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=tuya_repair)
+
+   Or go to Settings > Devices & services > Add integration > Tuya Repair.
 4. Choose "Use the Tuya integration's sign-in", then the device, and enter your 2.4 GHz WiFi
    details.
 
