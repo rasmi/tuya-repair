@@ -72,7 +72,7 @@ def _subscribe(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> Non
         vol.Required("type"): f"{c.DOMAIN}/act",
         vol.Required("entry_id"): str,
         vol.Required("action"): vol.In(
-            ["refresh", "readd", "replace", "test", "sign_in", "sign_out", "settings"]
+            ["refresh", "readd", "replace", "test", "sign_in", "sign_out", "settings", "clear_log"]
         ),
         vol.Optional("key"): str,
         vol.Optional("old_id"): str,
@@ -107,6 +107,8 @@ async def _act(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> Non
             await manager.async_sign_in(msg["country_code"], msg["username"], msg["password"])
         elif msg["action"] == "sign_out":
             await manager.async_sign_out()
+        elif msg["action"] == "clear_log":
+            await manager.async_clear_log()
         elif msg["action"] == "settings":
             await manager.async_change_settings(msg["settings"])
         else:

@@ -43,6 +43,8 @@ const STYLE = `
     border: 1px solid var(--divider-color, #9e9e9e); border-radius: 8px; color: inherit;
     background: var(--primary-background-color, #fafafa); }
   input:focus-visible { outline: 2px solid var(--primary-color, #0277bd); outline-offset: 1px; }
+  .bar { display: flex; align-items: center; justify-content: space-between; padding: 8px 16px 8px 0; }
+  .bar h2 { padding: 0 16px; }
   .field { display: grid; gap: 4px; max-width: 420px; }
   .secret { position: relative; }
   .secret input.text { padding-right: 76px; }
@@ -354,8 +356,14 @@ class TuyaRepairPanel extends HTMLElement {
         "Creates, changes and deletes a scene without running it.",
         this._button("test", "Test", account, "test", {}, "")));
     }
-    parts.push(routines, this._section("Log", account.log.map((e) => this._event(e)),
-      "Nothing yet."));
+    const log = this._section("Log", account.log.map((e) => this._event(e)), "Nothing yet.");
+    if (account.log.length) {
+      const title = log.querySelector("h2");
+      const bar = el("div", { className: "bar" });
+      title.replaceWith(bar);
+      bar.append(title, this._button("clear-log", "Clear", account, "clear_log", {}, "Log cleared."));
+    }
+    parts.push(routines, log);
     return parts;
   }
 

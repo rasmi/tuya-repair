@@ -238,6 +238,12 @@ class RepairManager:
         )
         self._set("signed_out")
 
+    async def async_clear_log(self) -> None:
+        """Empty the log."""
+        self.saved["log"] = []
+        await self._store.async_save(self.saved)
+        self._changed()
+
     async def async_change_settings(self, changes: dict[str, Any]) -> None:
         """Save what the owner changed on the page."""
         self._save_settings(**changes)

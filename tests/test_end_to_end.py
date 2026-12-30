@@ -785,6 +785,18 @@ async def test_sign_out_forgets_the_account(world):
     assert entry.data["account"] is None and entry.data["ssid"] == "Home"
 
 
+async def test_log_can_be_cleared(world):
+    w = world
+    await add_entry(w)
+    await remove(w)
+    assert log(w) == ["Feeder was removed from Tuya."]
+    assert (await act(w, "clear_log"))["success"]
+    assert log(w) == []
+    await w.hass.config_entries.async_reload(w.hass.config_entries.async_entries(c.DOMAIN)[0].entry_id)
+    await w.hass.async_block_till_done(wait_background_tasks=True)
+    assert log(w) == [] and manager_of(w).devices[UUID]["removed"]
+
+
 async def test_report_has_scenes_but_no_secrets(world):
     w = world
     await add_entry(w)
