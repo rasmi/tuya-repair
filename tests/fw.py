@@ -79,7 +79,8 @@ class OlderFeeder:
 
     KEY, RANDOM = b"1" * 16, b"2" * 16
 
-    def __init__(self, uuid=UUID, pid=PID, version=(4, 2)):
+    def __init__(self, uuid=UUID, pid=PID, version=(4, 2), oldest=False):
+        self.oldest = oldest  # advertises the way the first Bluetooth devices do
         self.uuid, self.pid, self.version = uuid, pid, version
         self.acks, self.got, self.out = [], [], []
         self.disconnected = False
@@ -92,6 +93,11 @@ class OlderFeeder:
         pass
 
     def advert(self):
+        if self.oldest:
+            service = b"\0" + self.pid.encode()
+            key = hashlib.md5(service[1:]).digest()
+            maker = b"\0\x03\0\0\0\0" + p._aes(key, key, p.compress_uuid(self.uuid), True)
+            return {p.SERVICE_A201: service}, {p.MANUFACTURER_ID: maker}
         service = b"\x43\x00\x00\x10" + self.pid.encode()
         key = hashlib.md5(service).digest()
         maker = b"\0\0\x04\x01" + p._aes(key, key, p.compress_uuid(self.uuid), True)

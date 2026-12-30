@@ -11,7 +11,7 @@ import json
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
@@ -88,6 +88,8 @@ class TuyaServers:
         self.domain = {"mobileApiUrl": "https://a1.tuyaus.com", "regionCode": "UE"}
         self.token_list = True
         self.refuse = set()  # parts of request names
+        self.home_token = True  # whether tokens can be tied to a home
+        self.homeless, self.no_home, self.refused = set(), {}, None
         self.blips = 0
         self.fail_scene_writes = 0
         self.saved = []  # routines as they were sent
@@ -124,7 +126,9 @@ class TuyaServers:
     def activate(self, value):
         """The feeder reached WiFi and presented its token."""
         assert value in self.tokens
-        self.devices[self.return_id] = time.time()
+        if self.refused:
+            return
+        (self.no_home if value in self.homeless else self.devices)[self.return_id] = time.time()
         self.used[value[2:10]] = self.return_id
 
     @asynccontextmanager
@@ -158,7 +162,7 @@ class TuyaServers:
         if [r for r in self.refuse if r in action]:
             raise Refusal("PERMISSION_DENIED")
         newer = {"m.scene.rule.simple.query", "m.scene.rule.detail", "m.thing.device.auth.key.get"}
-        if self.old_versions and (action in newer or (action.endswith("token.create") and version == "2.0")):
+        if self.old_versions and (action in newer or (action.endswith("token.create") and (version == "2.0" or action.startswith("s.m")))):
             raise Refusal("API_OR_API_VERSION_WRONG")
         if action == "thing.m.user.username.token.get":
             numbers = KEY.public_key().public_numbers()
@@ -173,7 +177,7 @@ class TuyaServers:
         assert self.sid, action
         if action == "m.life.home.space.list":
             return [{"gid": 77, "name": "Home"}]
-        without_home = ("thing.m.device.list.token", "thing.m.device.security.config", "m.scene.rule.save",
+        without_home = ("thing.m.device.list.token", "thing.m.device.security.config", "m.scene.rule.save", "thing.m.device.user.group.bind",
                         "thing.m.linkage.rule.enable", "thing.m.linkage.rule.disable")
         assert gid == (None if action in without_home else "77"), action
         if action == "m.life.my.group.device.list":
@@ -185,16 +189,26 @@ class TuyaServers:
                  "activeTime": t, "isOnline": i not in self.offline, "dataPointInfo": {"dps": {DPS.get(i, "3"): 1}}}
                 for i, t in self.devices.items()
             ]
-        if action == "thing.m.device.token.create":
+        if action.endswith("token.create"):
             assert body["timeZone"][0] in "+-" and body["timeZone"][3] == ":"
+            if version == "1.0" and not self.home_token:
+                raise Refusal("API_OR_API_VERSION_WRONG")
             token = f"tok{len(self.tokens):05d}"
             self.tokens.append(f"UE{token}s3cr")
+            if version == "2.0":
+                self.homeless.add(self.tokens[-1])
             return {"token": token, "secret": "s3cr"}
         if action == "thing.m.device.list.token":
             if not self.token_list:
                 raise Refusal("API_OR_API_VERSION_WRONG")
             joined = self.used.get(body["token"])
+            if self.refused:
+                return {"successDevices": [], "errorDevices": [{"id": NEW, "uuid": UUID, **self.refused}]}
             return {"successDevices": [{"id": joined}] if joined else [], "errorDevices": []}
+        if action == "thing.m.device.user.group.bind":
+            assert body["groupId"] == 77
+            self.devices[body["devId"]] = self.no_home.pop(body["devId"])
+            return True
         if action.endswith("device.auth.key.get"):
             assert body["mac"] == ""
             if version == "2.0":
@@ -262,11 +276,25 @@ class Radio:
         self.broken, self.tried = set(), []
         self.rssi = -50
         self.others = []
+        self.passive = None  # what a passive scan misses: "part" of the advert or "all" of it
+        self.scans = 0
+
+    async def scan(self, _hass, _duration):
+        self.scans += 1
+        self.asking = 2  # an active scan reaches a few looks
 
     def adverts(self, *_a, **_k):
         if not self.fw:
             return self.others
         service, maker = self.fw.advert()
+        if self.passive:
+            self.asking = getattr(self, "asking", 0) - 1
+            if self.asking < 0:
+                if self.passive == "all" and not self.fw.__dict__.get("met"):
+                    return self.others
+                maker = {}
+            else:
+                self.fw.met = True
         return [*self.others, SimpleNamespace(address="AA:BB", service_data=service, manufacturer_data=maker, rssi=self.rssi, time=time.monotonic())]
 
     async def connect(self, _cls, device, _name, disconnected_callback, **_k):
@@ -347,14 +375,18 @@ async def world(hass, hass_ws_client):
         patch(where, side_effect=make_manager),
         patch.object(m.bluetooth, "async_register_callback", return_value=lambda: None),
         patch.object(m.bluetooth, "async_discovered_service_info", radio.adverts),
+        patch.object(m.bluetooth, "async_request_active_scan", radio.scan, create=True),
         patch.object(m.bluetooth, "async_scanner_devices_by_address", lambda *_a, **_k: list(radio.paths)),
         patch.object(m.bluetooth, "async_current_scanners", lambda _h: [x.scanner for x in radio.paths]),
         patch.object(adapters, "establish_connection", radio.connect),
         patch.object(ble, "REPLY_TIMEOUT", 0.2),
         patch.object(ble, "PLAIN_TIMEOUT", 0.05),
         patch.object(ble, "HOLD_TIME", 0.2),
+        patch.object(cloud, "POLL_EVERY", 0.02),
         patch.object(cloud, "async_get_clientsession", return_value=servers),
         patch.object(m, "SETTLE", 0),
+        patch.object(m, "SCAN_TIME", 0),
+        patch.object(m, "SCAN_EVERY", 0),
         patch.object(m, "RETRY_AFTER", (0,)),
         patch.object(m, "REPAIR_AFTER", (0,)),
         patch.object(sc, "VERIFY_DELAY", 0),
@@ -616,7 +648,63 @@ async def test_page_gets_updates_and_reasons(world):
     account = (await client.receive_json())["event"]["accounts"][0]
     assert [d["state"] for d in account["devices"]] == ["offline", "online"]
     result = await act(w, "readd", key=UUID)
-    assert "not in pairing mode" in result["error"]["message"]
+    assert "not found over Bluetooth" in result["error"]["message"]
+
+
+@pytest.mark.parametrize("missed", ["part", "all"])
+@pytest.mark.parametrize("button", [True, False])
+async def test_passive_scanning_does_not_hide_a_device(world, missed, button):
+    w = world
+    w.radio.passive = missed
+    await add_entry(w)
+    await tick(w, 3)
+    assert w.radio.scans == 0  # nothing to look for
+    await remove(w)
+    w.radio.fw = Firmware()
+    if button:
+        assert (await act(w, "readd", key=UUID))["success"]
+    await tick(w, 4)
+    assert w.radio.scans and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+    assert w.radio.last and w.radio.connections == 1
+
+
+@pytest.mark.parametrize("missed", ["part", "all", None])
+@pytest.mark.parametrize("before_setup", [True, False])
+async def test_oldest_kind_of_advert_is_seen_with_passive_scanning(world, missed, before_setup):
+    w = world
+    for rule in w.servers.scenes.values():
+        for part in rule["actions"]:
+            part["productId"] = PID if part["entityId"] == OLD else "lamp"
+    w.radio.passive = missed
+    if before_setup:
+        w.servers.remove()
+    await add_entry(w)
+    if not before_setup:
+        await remove(w)
+    w.radio.fw = OlderFeeder(oldest=True)
+    await tick(w, 4)
+    assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"], log(w)
+    assert w.radio.connections == 1
+
+
+async def test_countdown_starts_before_the_whole_advert_is_in(world):
+    w = world
+    await add_entry(w)
+    await remove(w)
+    w.radio.passive, w.radio.fw = "part", OlderFeeder(oldest=True)
+    with patch.object(m, "SETTLE", 30), patch.object(m.bluetooth, "async_request_active_scan", AsyncMock()):
+        await tick(w, 2)
+        feeder = next(d for d in manager_of(w).state()["devices"] if d["name"] == "Feeder")
+        assert feeder["waiting"] and 25 < feeder["starts_in"] <= 30
+
+
+async def test_partial_advert_of_an_unknown_kind_starts_a_scan(world):
+    w = world
+    await add_entry(w)
+    w.radio.others = [SimpleNamespace(address="CC:DD", service_data={p.SERVICE_A201: b"\0" + PID.encode()},
+                                      manufacturer_data={}, rssi=-50, time=time.monotonic())]
+    await tick(w, 3)
+    assert w.radio.scans == 1
 
 
 async def test_check_now_says_what_it_found(world, caplog):
@@ -630,13 +718,13 @@ async def test_check_now_says_what_it_found(world, caplog):
     await add_entry(w)
     assert await check() == "No devices are removed."
     await remove(w)
-    text = "Feeder was removed and is not in pairing mode nearby. Hold its setup button until the light blinks."
-    assert await check() == text
+    assert await check() == "Feeder is removed and was not found over Bluetooth."
     w.radio.paths[0].scanner.scanning = False
     assert (await check()).endswith("Home Assistant's Bluetooth is not scanning.")
+    w.radio.paths[0].scanner.scanning = True
     w.radio.fw = Firmware()
-    assert await check() == "Feeder was removed and is in pairing mode."
-    assert f"model {PID}, in pairing mode, header" in caplog.text and "hci0 (not scanning)" in caplog.text
+    assert await check() == "Feeder is removed and was found over Bluetooth."
+    assert f"model {PID}, in pairing mode, header" in caplog.text and "hci0 (not scanning, " in caplog.text
     assert UUID not in caplog.text and "AA:BB" not in caplog.text
     w.radio.fw = None
     await tick(w)
@@ -787,7 +875,7 @@ async def test_unknown_device_is_ignored_unless_confirmed(world):
     w.radio.fw = Firmware(uuid="uuid0123456789abZZZZ")
     await tick(w, 3)
     assert w.radio.connections == 0 and log(w) == []
-    found = "No devices are removed. A Tuya device that is not on your account is in pairing mode nearby."
+    found = "No devices are removed. A new Tuya device was found over Bluetooth."
     assert (await act(w, "refresh"))["result"]["message"] == found
 
 
@@ -825,6 +913,40 @@ async def test_device_of_the_first_security_generation_comes_back(world):
     w.radio.fw = OlderFeeder()
     await tick(w, 3)
     assert w.radio.connections == 1 and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+
+
+async def test_device_added_without_a_home_is_put_in_one(world, caplog):
+    w = world
+    caplog.set_level("INFO", logger="custom_components.tuya_repair")
+    w.servers.home_token = False
+    await add_entry(w)
+    await remove(w)
+    await reset_and_wait(w)
+    assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"] and not w.servers.no_home
+    assert "Tuya's answer about the device: 1 added, 0 refused" in caplog.text and NEW not in caplog.text
+
+
+async def test_token_is_tied_to_the_home(world):
+    w = world
+    await add_entry(w)
+    await remove(w)
+    await reset_and_wait(w)
+    assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+    assert "s.m.gw.token.create" in w.servers.asked and "thing.m.device.user.group.bind" not in w.servers.asked
+
+
+@pytest.mark.parametrize("final", [True, False])
+@pytest.mark.parametrize("code, reason", [
+    ("DEVICE_ALREADY_BIND", "it is still on another Smart Life account"), ("SOMETHING_ELSE", "Limit reached")])
+async def test_reason_is_shown_when_tuya_refuses_the_device(world, caplog, code, reason, final):
+    w = world
+    caplog.set_level("INFO", logger="custom_components.tuya_repair")
+    w.servers.refused = {"errorCode": code, "errorMsg": "Limit reached", "relyCloud": final}
+    await add_entry(w)
+    await remove(w)
+    await reset_and_wait(w)
+    assert any(f"Tuya refused it: {reason}" in t for t in log(w))
+    assert f"0 added, 1 refused ({code})" in caplog.text
 
 
 async def test_device_reports_why_it_cannot_join(world):

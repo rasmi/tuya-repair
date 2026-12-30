@@ -58,6 +58,14 @@ CONDITION_FIELDS = (
     *("productId", "productPic", "iconUrl", "deleteDevIcon", "defaultIconUrl"),
 )
 SCENE, AUTOMATION = 1, 2  # ruleGenre
+POLL_EVERY = 5
+# Why Tuya refuses a device that reached it.
+REFUSALS = {
+    "DEVICE_ALREADY_BIND": "it is still on another Smart Life account. Remove it there first",
+    "GUEST_NOT_SUPPORT_STRONG_BIND": "guest accounts cannot add it",
+    "APP_PRODUCT_UNSUPPORT": "Smart Life does not support this model",
+    "APP_UUID_UNSUPPORT": "Smart Life does not support this device",
+}
 
 
 class CloudError(Exception):
@@ -85,6 +93,7 @@ class PairingToken:
     auth_key: bytes | None = field(default=None, repr=False)
     auth_random: bytes | None = field(default=None, repr=False)
     short: str = field(default="", repr=False)  # how Tuya names it when asked who used it
+    home_id: str | None = None  # where the device goes
 
 
 @dataclass(frozen=True)
@@ -298,9 +307,12 @@ class TuyaCloud:
     ) -> PairingToken:
         """Ask for a token, with the device's Bluetooth key for its security generation."""
         now = datetime.now(ZoneInfo(self._hass.config.time_zone)).strftime("%z")
-        body = {"timeZone": f"{now[:3]}:{now[3:]}", "timeZoneId": self._hass.config.time_zone}
+        body = {"timeZone": f"{now[:3]}:{now[3:]}"}
         action = "thing.m.device.token.create"
-        token = await self._first_of(home_id, (action, "2.0", body), (action, "1.0", body))
+        # The app uses the first one. The last one ignores the home.
+        token = await self._first_of(
+            home_id, ("s.m.gw.token.create", "1.0", body), (action, "1.0", body), (action, "2.0", body)
+        )
         value, short = _token(token, self.region)
         extra: Any = None
         if uuid:
@@ -323,6 +335,7 @@ class TuyaCloud:
             auth_key=_hex16(extra.get("encryptedAuthKey") or extra.get("authKey")),
             auth_random=_hex16(extra.get("random")),
             short=short,
+            home_id=home_id,
         )
 
     async def security_settings(self, level: int) -> dict[str, Any]:
@@ -337,10 +350,18 @@ class TuyaCloud:
             raise CloudError("unexpected", "Tuya sent no security settings")
         return found
 
-    async def _joined_with(self, token: PairingToken) -> set[str]:
-        """IDs of the devices that used a token."""
-        rows = _rows(await self._call("thing.m.device.list.token", "5.0", {"token": token.short}))
-        return {str(i) for row in rows for i in (row.get("devId"), row.get("id"), row.get("gwId")) if i}
+    async def _joined_with(self, token: PairingToken) -> tuple[set[str], list[dict[str, Any]]]:
+        """IDs of the devices added with a token, and the devices Tuya refused."""
+        found = await self._call("thing.m.device.list.token", "5.0", {"token": token.short})
+        found = found if isinstance(found, dict) else {}
+        added = {str(row.get("id") or row.get("devId") or "") for row in _rows(found.get("successDevices"))}
+        return added - {""}, _rows(found.get("errorDevices"))
+
+    async def _put_in_home(self, device_id: str, home_id: str) -> None:
+        """Show a device in a home. Tuya can add one to the account without a home."""
+        body = {"devId": device_id, "groupId": int(home_id)}
+        await self._call("thing.m.device.user.group.bind", "1.0", body)
+        _LOGGER.info("Put the device in the home")
 
     async def wait_for_device(
         self,
@@ -348,35 +369,58 @@ class TuyaCloud:
         token: PairingToken,
         uuid: str | None,
         before: set[str],
-        interval: float = 5,
     ) -> Device:
         """Wait until the device is on the account again."""
         started = time.time() - 120  # allows for a clock that is a little off
         deadline = time.monotonic() + timeout
-        noted = False
+        problem = CloudError("timeout", "it got the WiFi details but did not come online")
+        noted = ""
+        homeless: set[str] = set()  # added, but in no home when last checked
+        moved: set[str] = set()
         while True:
             joined: set[str] = set()
+            refused: list[dict[str, Any]] = []
             try:
-                if (joined := await self._joined_with(token)) and not noted:
-                    noted = True
-                    _LOGGER.info("Tuya says %d device(s) used the pairing token", len(joined))
+                joined, refused = await self._joined_with(token)
             except SignedOutError:
                 raise
             except CloudError:
                 pass  # the device list below shows it too
+            codes = ", ".join(str(row.get("errorCode")) for row in refused)
+            answer = f"{len(joined)} added, {len(refused)} refused" + (f" ({codes})" if codes else "")
+            if answer != noted and (joined or refused):
+                noted = answer
+                _LOGGER.info("Tuya's answer about the device: %s", answer)
+            if refused and not joined:
+                row = refused[0]
+                reason = (
+                    REFUSALS.get(str(row.get("errorCode"))) or row.get("errorMsg") or "Tuya gave no reason"
+                )
+                problem = CloudError(str(row.get("errorCode") or "refused"), f"Tuya refused it: {reason}")
+                if row.get("relyCloud"):  # final, as in the app
+                    raise problem
             try:
                 for device in await self.devices():
                     ours = device.uuid == uuid if uuid else device.id not in before
                     new = device.id not in before or device.active_time >= started
                     if device.id in joined or (ours and new):
                         return device
+                # Tuya gets a moment to do this by itself.
+                if token.home_id and (stuck := (joined & homeless) - moved):
+                    moved |= stuck
+                    for device_id in stuck:
+                        await self._put_in_home(device_id, token.home_id)
+                    continue
+                homeless = joined
             except SignedOutError:
                 raise
             except CloudError:
                 pass  # it may well have joined, so one bad reply is no reason to give up
             if time.monotonic() >= deadline:
-                raise CloudError("timeout", "it got the WiFi details but did not come online")
-            await asyncio.sleep(interval)
+                if joined:
+                    raise CloudError("no_home", "Tuya added it, but it does not show up in your home")
+                raise problem
+            await asyncio.sleep(POLL_EVERY)
 
     # Routines
 

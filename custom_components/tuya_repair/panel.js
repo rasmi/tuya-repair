@@ -289,9 +289,8 @@ class TuyaRepairPanel extends HTMLElement {
 
   _device(account, device) {
     let note = "";
-    if (device.waiting) note = "In pairing mode.";
+    if (device.waiting) note = "Found over Bluetooth.";
     else if (device.sub && device.state === "removed") note = "Connects through a hub. Re-add it in Smart Life.";
-    else if (device.state === "removed") note = "Not in pairing mode. To re-add it, hold its setup button until the light blinks.";
     if (device.key && !device.automatic && !device.sub) note = `Not re-added automatically. ${note}`;
     const show = device.key && !device.sub && (device.state === "removed" || device.waiting);
     return this._row(device.name, [note, note ? " " : "", this._until(account, device)], this._state(DEVICE[device.state]), show
@@ -303,7 +302,7 @@ class TuyaRepairPanel extends HTMLElement {
     return this._row("New Tuya device nearby",
       [`Not on your account. ${device.maybe ? `Could be ${device.maybe}. ` : ""}Adding it shares your WiFi details with it. Signal: ${device.signal} dBm. `,
         this._until(account, device)],
-      this._state(["warn", "In pairing mode"]),
+      this._state(["warn", "Found"]),
       this._button(`readd-${device.key}`, "It's mine, add it", account, "readd", { key: device.key }, "The device was added."));
   }
 
@@ -311,7 +310,7 @@ class TuyaRepairPanel extends HTMLElement {
     const id = `fix-${routine.id}-${device.id}`;
     if (device.waiting) {
       return el("div", { className: "fix" },
-        el("span", { className: "note" }, `${device.name} was removed and is in pairing mode. `, this._until(account, device)),
+        el("span", { className: "note" }, `${device.name} was removed and found over Bluetooth. `, this._until(account, device)),
         this._button(id, "Re-add and repair", account, "readd", { key: device.waiting }, `${device.name} is back.`));
     }
     const near = account.nearby.filter((other) => other.maybe === device.name);

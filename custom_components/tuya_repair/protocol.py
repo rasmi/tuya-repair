@@ -403,8 +403,9 @@ def parse_advertisement(
             mac = maker[5:11].hex()
     elif (data := service_data.get(SERVICE_A201)) and len(data) > 1:
         if data[0] == 0:
+            # A device that is set up encrypts this, so a readable one is waiting to be paired.
             product_id = _readable(data[1:])
-            bound = None if product_id else True
+            bound = product_id is None
         id_key = data[1:]
         id_pos = 6
         version = maker[1] if maker and len(maker) > 1 else 3

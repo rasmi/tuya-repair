@@ -7,7 +7,7 @@ import logging
 import os
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
 from typing import Any
@@ -54,6 +54,10 @@ RETRY_AFTER = (10, 30, 300, 900, 3600)
 # Pairing mode lasts 3 minutes on most devices, so a later one was started by hand.
 NEW_START = 240
 REPAIR_TRIES = 8
+# Home Assistant mostly listens without asking devices for the rest of their advert.
+SCAN_TIME = 10
+SCAN_EVERY = 30  # while a device is missing
+SCAN_AGAIN = 300  # for a nearby device that sent only part of its advert
 JOIN_TIMEOUT = 240  # the token lasts 300
 LOG_LENGTH = 200
 # To fill in the sign-in form where Home Assistant knows the country.
@@ -112,6 +116,9 @@ class RepairManager:
         self._failed_at: dict[str, float] = {}
         self._asked: set[str] = set()
         self._unmatched: set[str] = set()
+        self._adverts: dict[str, tuple[dict[str, bytes], bytes]] = {}  # the last whole one of each address
+        self._scanned: dict[str, float] = {}
+        self._scan_at = 0.0
         self._sighted: dict[str, str] = {}  # what each Tuya device nearby last said it was doing
         self._repair_at = 0.0
         self._timer: Callable[[], None] | None = None
@@ -298,6 +305,61 @@ class RepairManager:
         ]
         return same[0] if len(same) == 1 else None
 
+    def _read(self, info: bluetooth.BluetoothServiceInfoBleak) -> Advertisement | None:
+        """Decode an advert, adding the part that only comes with an active scan."""
+        maker = info.manufacturer_data
+        if MANUFACTURER_ID in maker:
+            self._adverts[info.address] = (dict(info.service_data), maker[MANUFACTURER_ID])
+        elif (last := self._adverts.get(info.address)) and last[0] == info.service_data:
+            maker = {MANUFACTURER_ID: last[1]}
+        return parse_advertisement(info.service_data, maker)
+
+    def _doing(self, info: bluetooth.BluetoothServiceInfoBleak) -> str | None:
+        """What a Tuya device nearby is doing, or None if it is not a Tuya device."""
+        if advert := self._read(info):
+            if not advert.bound and not advert.uuid_bytes and not advert.mac:
+                return "in pairing mode, hardware ID missing"
+            return "already set up" if advert.bound else "in pairing mode"
+        services = info.service_data.keys() | set(getattr(info, "service_uuids", ()))
+        ours = MANUFACTURER_ID in info.manufacturer_data or {SERVICE_FD50, SERVICE_A201} & services
+        return "sending part of its advert" if ours else None
+
+    def _sighting(self, info: bluetooth.BluetoothServiceInfoBleak) -> str:
+        """A Tuya device nearby, for Home Assistant's log."""
+        advert = self._read(info)
+        data = info.service_data.get(SERVICE_FD50) or info.service_data.get(SERVICE_A201) or b""
+        age = max(0, round(time.monotonic() - info.time))
+        return (
+            f"model {advert.product_id if advert else None}, {self._doing(info)}, "
+            f"header {data[:4].hex()}, signal {info.rssi} dBm, {age} s ago"
+        )
+
+    def _should_scan(self, now: float) -> bool:
+        """Whether a device is missing, or one nearby has not sent all of its advert."""
+        partial_ones = {
+            info.address
+            for info in bluetooth.async_discovered_service_info(self.hass, connectable=True)
+            if info.time > now - STALE
+            and info.rssi >= TOO_FAR
+            and self._doing(info) in ("in pairing mode, hardware ID missing", "sending part of its advert")
+            and now >= self._scanned.get(info.address, 0) + SCAN_AGAIN
+        }
+        self._scanned |= dict.fromkeys(partial_ones, now)
+        if partial_ones:
+            return True
+        excluded = self.settings[c.CONF_EXCLUDED]
+        gone = any(d["removed"] and not d["sub"] and k not in excluded for k, d in self.devices.items())
+        return now >= self._scan_at and (gone or bool(self._only_in_routines()))
+
+    async def _scan(self) -> None:
+        """Ask nearby devices for their whole advert. Older Home Assistant versions always do."""
+        self._scan_at = time.monotonic() + SCAN_TIME + SCAN_EVERY
+        if scan := getattr(bluetooth, "async_request_active_scan", None):
+            try:
+                await scan(self.hass, SCAN_TIME)
+            except Exception as err:
+                _LOGGER.warning("Could not scan for Bluetooth devices: %s", err)
+
     @callback
     def _look(self) -> None:
         """Refresh the list of devices asking to be paired.
@@ -308,13 +370,14 @@ class RepairManager:
         now = time.monotonic()
         found: dict[str, Waiting] = {}
         before = self.waiting
+        since = {w.info.address: w.since for w in before.values()}
         adverts: list[tuple[str, str | None, Advertisement, bluetooth.BluetoothServiceInfoBleak]] = []
         for info in bluetooth.async_discovered_service_info(self.hass, connectable=True):
-            advert = parse_advertisement(info.service_data, info.manufacturer_data)
-            if info.time > now - STALE and info.rssi >= TOO_FAR and (doing := _doing(info)):
+            advert = self._read(info)
+            if info.time > now - STALE and info.rssi >= TOO_FAR and (doing := self._doing(info)):
                 if self._sighted.get(info.address) != doing:
                     self._sighted[info.address] = doing
-                    _LOGGER.info("Tuya device nearby: %s", _sighting(info))
+                    _LOGGER.info("Tuya device nearby: %s", self._sighting(info))
             if advert is None or advert.bound:
                 continue
             uuid = self._identify(advert)
@@ -349,7 +412,7 @@ class RepairManager:
                 secure=advert.secure,
                 by_mac=advert.mac is not None,
                 info=info,
-                since=self.waiting[key].since if key in self.waiting else now,
+                since=since.get(info.address, now),
             )
         changed = found.keys() != self.waiting.keys()
         for key in self.waiting.keys() - found.keys():
@@ -457,6 +520,8 @@ class RepairManager:
         if self._tuya_changed() or {key for key, w in self.waiting.items() if w.known} - known:
             await self.async_refresh()
         now = time.monotonic()
+        if self._should_scan(now):
+            self.entry.async_create_background_task(self.hass, self._scan(), "tuya_repair scan")
         if self.saved["jobs"] and now >= self._repair_at:
             async with self._lock:
                 await self._run_jobs()
@@ -513,16 +578,19 @@ class RepairManager:
         """Check because the owner asked. Returns what was found."""
         if self._lock.locked():
             raise HomeAssistantError("Tuya Repair is busy. Try again in a minute.")
-        await self.async_refresh()
+        await asyncio.gather(self.async_refresh(), self._scan())
         self._look()
         scanners = [s for s in bluetooth.async_current_scanners(self.hass) if s.connectable]
         seen = list(bluetooth.async_discovered_service_info(self.hass, connectable=False))
         _LOGGER.info(
             "Bluetooth adapters: %s. Devices in range: %d. Tuya devices: %s",
-            ", ".join(f"{s.name} ({'scanning' if s.scanning else 'not scanning'})" for s in scanners)
+            ", ".join(
+                f"{s.name} ({'scanning' if s.scanning else 'not scanning'}, {s.current_mode})"
+                for s in scanners
+            )
             or "none",
             len(seen),
-            "; ".join(_sighting(info) for info in seen if _doing(info)) or "none",
+            "; ".join(self._sighting(info) for info in seen if self._doing(info)) or "none",
         )
         if self.refused:
             raise HomeAssistantError(f"Could not check everything. {' '.join(self.refused.values())}")
@@ -531,18 +599,15 @@ class RepairManager:
         found = []
         for device in removed:
             if device["waiting"]:
-                found.append(f"{device['name']} was removed and is in pairing mode.")
+                found.append(f"{device['name']} is removed and was found over Bluetooth.")
             elif state["nearby"]:
-                found.append(f"{device['name']} was removed.")
+                found.append(f"{device['name']} is removed.")
             else:
-                found.append(f"{device['name']} was removed and is not in pairing mode nearby.")
-        if not state["nearby"] and any(not d["waiting"] for d in removed):
-            if any(s.scanning for s in scanners):
-                found.append("Hold its setup button until the light blinks.")
-            else:
-                found.append("Home Assistant's Bluetooth is not scanning.")
+                found.append(f"{device['name']} is removed and was not found over Bluetooth.")
+        if not any(s.scanning for s in scanners):
+            found.append("Home Assistant's Bluetooth is not scanning.")
         if state["nearby"]:
-            found.append("A Tuya device that is not on your account is in pairing mode nearby.")
+            found.append("A new Tuya device was found over Bluetooth.")
         if not removed:
             found.insert(0, "No devices are removed.")
         return " ".join(found)
@@ -615,13 +680,16 @@ class RepairManager:
         """Add one device now, because the owner asked. They may say which removed device it is."""
         if self._lock.locked():
             raise HomeAssistantError("Another repair is running. Try again in a minute.")
+        self._look()
+        if key not in self.waiting:
+            await self._scan()
         async with self._lock:
             self._look()
-            if (device := self.waiting.get(key)) is None:
-                raise HomeAssistantError(
-                    "The device is not in pairing mode. Hold its setup button until the light blinks, "
-                    "then try again."
-                )
+            # Until its whole advert is in, a device goes by its address.
+            named = (w for w in self.waiting.values() if key in (w.key, w.info.address))
+            if (device := next(named, None)) is None:
+                raise HomeAssistantError("The device was not found over Bluetooth.")
+            key = device.key
             if not self.cloud.signed_in or not self.settings[c.CONF_SSID]:
                 raise HomeAssistantError("Sign in and enter your WiFi details first.")
             if replaces in self._only_in_routines() and not device.known:
@@ -648,6 +716,13 @@ class RepairManager:
 
     async def _try(self, device: Waiting) -> str | None:
         """Add a device. Returns why it failed, if it did."""
+        if device.uuid is None:
+            await self._scan()  # its ID comes with the rest of its advert
+            self._look()
+            same = (w for w in self.waiting.values() if w.info.address == device.info.address)
+            if (whole := next(same, None)) is None:
+                return "it turned out to be set up already"
+            device = replace(whole, replaces=whole.replaces or device.replaces)
         try:
             await self._pair(device)
         except (CloudError, SetupError) as err:
@@ -669,7 +744,7 @@ class RepairManager:
         self._set("failed" if self.cloud.signed_in else "signed_out", text)
         self._notify(
             device.key,
-            f"{text}\n\nHome Assistant will try again while the device is in pairing mode.",
+            f"{text}\n\nHome Assistant will try again.",
         )
         await self._store.async_save(self.saved)
         return reason
@@ -935,22 +1010,3 @@ class RepairManager:
             ],
             "log": self.saved["log"][:100],
         }
-
-
-def _doing(info: bluetooth.BluetoothServiceInfoBleak) -> str | None:
-    """What a Tuya device nearby is doing, or None if it is not a Tuya device."""
-    if advert := parse_advertisement(info.service_data, info.manufacturer_data):
-        return "already set up" if advert.bound else "in pairing mode"
-    ours = (
-        MANUFACTURER_ID in info.manufacturer_data or {SERVICE_FD50, SERVICE_A201} & info.service_data.keys()
-    )
-    return "sending an incomplete advert" if ours else None
-
-
-def _sighting(info: bluetooth.BluetoothServiceInfoBleak) -> str:
-    """A Tuya device nearby, for Home Assistant's log."""
-    advert = parse_advertisement(info.service_data, info.manufacturer_data)
-    data = info.service_data.get(SERVICE_FD50) or info.service_data.get(SERVICE_A201) or b""
-    model = advert.product_id if advert else None
-    age = max(0, round(time.monotonic() - info.time))
-    return f"model {model}, {_doing(info)}, header {data[:4].hex()}, signal {info.rssi} dBm, {age} s ago"

@@ -20,7 +20,7 @@
         "state": {
           "signed_out": "Not signed in",
           "watching": "Watching",
-          "ready_to_pair": "Device in pairing mode",
+          "ready_to_pair": "Device found",
           "pairing": "Pairing over Bluetooth",
           "joining": "Joining WiFi",
           "repairing": "Repairing routines",
