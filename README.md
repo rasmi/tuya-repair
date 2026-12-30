@@ -38,8 +38,7 @@ Select **Settings** to exclude devices, change the WiFi network or sign out.
 Your Smart Life password is sent to Tuya and not stored. The signed-in session is stored in Home
 Assistant.
 
-If you use Google or Apple to sign in to Smart Life, set a password in the app first. Accounts that need a
-verification code at sign-in are not supported.
+If you use Google or Apple to sign in to Smart Life, set a password in the app first.
 
 Your WiFi password is stored in Home Assistant and sent to devices over Bluetooth when they are added
 back. Devices that don't support encrypted setup receive it unencrypted. To prevent that, turn off
