@@ -11,11 +11,11 @@ Smart Life routines that use them.
 
 ## Install
 
-1. Add this repository to HACS, then download Tuya Repair:
+1. Click the button and download Tuya Repair:
 
    [![Open this repository in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=rasmi&repository=tuya-repair&category=integration)
 2. Restart Home Assistant.
-3. The first time, go to **Settings > Devices & services > Add integration** and choose **Tuya Repair**.
+3. Click the same button again and add the integration.
 
 ## Use
 
