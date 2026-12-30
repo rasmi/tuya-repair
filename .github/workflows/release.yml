@@ -1,0 +1,31 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [custom_components/tuya_repair/manifest.json]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Publish a release for a new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -r .version custom_components/tuya_repair/manifest.json)
+          if gh release view "$version" > /dev/null 2>&1; then
+            exit 0
+          fi
+          previous=$(git describe --tags --abbrev=0 2> /dev/null || true)
+          git log --no-merges --format='- %s' ${previous:+"$previous..HEAD"} > /tmp/notes.md
+          if [ -z "$previous" ]; then
+            echo "First release." > /tmp/notes.md
+          fi
+          gh release create "$version" --target "$GITHUB_SHA" --title "$version" --notes-file /tmp/notes.md
