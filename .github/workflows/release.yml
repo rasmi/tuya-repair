@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: [custom_components/tuya_repair/manifest.json]
+    paths: [custom_components/tuya_repair/manifest.json, .github/workflows/release.yml]
 
 permissions:
   contents: write
@@ -12,7 +12,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Publish a release for a new version
