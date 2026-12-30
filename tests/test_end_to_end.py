@@ -239,12 +239,13 @@ class Radio:
         self.paths = [adapter("hci0", -60)]
         self.broken, self.tried = set(), []
         self.rssi = -50
+        self.others = []
 
     def adverts(self, *_a, **_k):
         if not self.fw:
-            return []
+            return self.others
         service, maker = self.fw.advert()
-        return [SimpleNamespace(address="AA:BB", service_data=service, manufacturer_data=maker, rssi=self.rssi, time=time.monotonic())]
+        return [*self.others, SimpleNamespace(address="AA:BB", service_data=service, manufacturer_data=maker, rssi=self.rssi, time=time.monotonic())]
 
     async def connect(self, _cls, device, _name, disconnected_callback, **_k):
         self.tried.append(device)
@@ -502,6 +503,23 @@ async def test_only_removed_device_is_recognized_close_by(world, caplog):
     await reset_and_wait(w)
     assert w.radio.connections == 1 and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
     assert "not recognized" not in caplog.text
+
+
+async def test_distant_device_is_ignored(world):
+    w = world
+    w.servers.remove()
+    sync(w)
+    await add_entry(w)
+    service = {p.SERVICE_A201: b"\0othermodel"}
+    w.radio.others = [SimpleNamespace(address="CC:DD", service_data=service, manufacturer_data={p.MANUFACTURER_ID: b"\0"}, rssi=-98, time=time.monotonic())]
+    await tick(w)
+    assert manager_of(w).state()["nearby"] == []
+    w.radio.others[0].rssi = -80
+    await tick(w)
+    assert [d["signal"] for d in manager_of(w).state()["nearby"]] == [-80]
+    w.radio.others[0].rssi = -98
+    await reset_and_wait(w)
+    assert w.radio.connections == 1 and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
 
 
 @pytest.mark.parametrize("reason", ["two removed", "other model", "nothing removed", "excluded"])

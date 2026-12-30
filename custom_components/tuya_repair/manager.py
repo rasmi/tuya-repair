@@ -42,6 +42,7 @@ REFRESH_EVERY = timedelta(minutes=30)
 SETTLE = 30  # lets someone who is using their phone go first
 STALE = 90
 CLOSE_BY = -65  # dBm, about the same room
+TOO_FAR = -90  # dBm, too weak to set a device up
 REPAIR_AFTER = (300, 900, 3600)
 RETRY_AFTER = (10, 30, 300, 900, 3600)
 # Pairing mode lasts 3 minutes on most devices, so a later one was started by hand.
@@ -305,6 +306,8 @@ class RepairManager:
             uuid = self._identify(advert)
             key = uuid or info.address
             if info.time <= max(now - STALE, self._ignore_before.get(key, 0)):
+                continue
+            if key not in self.devices and info.rssi < TOO_FAR:
                 continue
             adverts.append((key, uuid, advert, info))
         new = [advert.product_id for key, _, advert, _ in adverts if key not in self.devices]
