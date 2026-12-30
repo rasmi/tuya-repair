@@ -37,9 +37,8 @@ Select **Settings** to exclude devices, change the WiFi network or sign out.
 
 ## Sign-in and passwords
 
-Tuya Repair signs in the way the Smart Life app does. Tuya does not officially support this for other
-software. Your Smart Life password is sent to Tuya and not stored. The signed-in session is stored in
-Home Assistant.
+Your Smart Life password is sent to Tuya and not stored. The signed-in session is stored in Home
+Assistant.
 
 If you use Google or Apple to sign in to Smart Life, set a password in the app first. Accounts that need a
 verification code at sign-in are not supported.
@@ -47,11 +46,5 @@ verification code at sign-in are not supported.
 Your WiFi password is stored in Home Assistant and sent to devices over Bluetooth when they are added
 back. Devices that don't support encrypted setup receive it unencrypted. To prevent that, turn off
 **Allow unencrypted Bluetooth setup** in **Settings**.
-
-## Development
-
-`tests/build_firmware.sh` builds the device side of the Bluetooth protocol from
-[TuyaOpen-Core](https://github.com/tuya/TuyaOpen-Core). Set `TUYA_FW` to the resulting library and run
-`pytest`.
 
 This project is not affiliated with Tuya.
