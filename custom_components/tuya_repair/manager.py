@@ -41,6 +41,7 @@ CHECK_EVERY = timedelta(seconds=5)
 REFRESH_EVERY = timedelta(minutes=30)
 SETTLE = 30  # lets someone who is using their phone go first
 STALE = 90
+CLOSE_BY = -65  # dBm, about the same room
 REPAIR_AFTER = (300, 900, 3600)
 RETRY_AFTER = (10, 30, 300, 900, 3600)
 # Pairing mode lasts 3 minutes on most devices, so a later one was started by hand.
@@ -100,6 +101,7 @@ class RepairManager:
         self._not_before: dict[str, float] = {}
         self._failed_at: dict[str, float] = {}
         self._asked: set[str] = set()
+        self._unmatched: set[str] = set()
         self._repair_at = 0.0
         self._timer: Callable[[], None] | None = None
         self._tuya_ids: frozenset[str] | None = None
@@ -311,6 +313,13 @@ class RepairManager:
             product_id = advert.product_id
             lone = record is None and new.count(product_id) == 1
             replaces = self._removed_of(product_id) if lone else None
+            if lone and not replaces and len(new) == 1 and info.rssi >= CLOSE_BY:
+                replaces = self._only_candidate(product_id)
+            if record is None and not replaces and key not in self._unmatched:
+                self._unmatched.add(key)
+                _LOGGER.warning(
+                    "Nearby device not recognized: %s", self._why_unmatched(product_id, info.rssi)
+                )
             found[key] = Waiting(
                 key=key,
                 uuid=uuid,
@@ -380,6 +389,23 @@ class RepairManager:
             )
         ]
         return found[0] if len(found) == 1 else None
+
+    def _only_candidate(self, product_id: str | None) -> str | None:
+        """The only removed device, unless it is known to be another model."""
+        missing = list(self._only_in_routines())
+        if len(missing) != 1:
+            return None
+        known = self._model_of(missing[0])
+        return None if known and product_id and known != product_id else missing[0]
+
+    def _model_of(self, device_id: str) -> str | None:
+        """The model of a device, where a routine names it."""
+        models = (details(rule).get(device_id, ("", ""))[1] for rule in self.rules)
+        return next(filter(None, models), None)
+
+    def _why_unmatched(self, product_id: str | None, signal: int) -> str:
+        removed = [f"{self._name(i)} (model {self._model_of(i)})" for i in self._only_in_routines()]
+        return f"model {product_id}, signal {signal} dBm. Removed: {', '.join(removed) or 'none'}"
 
     def _ids(self, key: str) -> list[str]:
         """Every ID a known device has had."""
@@ -594,22 +620,28 @@ class RepairManager:
         home_id = device.home_id or self._likely_home() or next(iter(await self.cloud.homes()), None)
         token = await self.cloud.pairing_token(home_id, device.uuid, device.info.address)
         self.refused.pop("token", None)
-        _LOGGER.info(
-            "Pairing %s: model %s, encryption key %s",
-            device.name,
-            device.product_id,
-            "available" if token.auth_key and token.auth_random else "not available",
-        )
-        method = await async_send_wifi(
-            partial(async_connect, self.hass, device.info.address, device.name),
-            token,
-            self.settings[c.CONF_SSID],
-            self.settings[c.CONF_WIFI_PASSWORD],
-            device.uuid,
-            self.settings[c.CONF_ALLOW_PLAINTEXT],
-        )
-        self._set("joining", f"{device.name}: WiFi details sent ({method})")
-        joined = await self.cloud.wait_for_device(JOIN_TIMEOUT, token, device.uuid, before)
+        key = "available" if token.auth_key and token.auth_random else "not available"
+        steps = [f"model {device.product_id}, region {self.cloud.region}, encryption key {key}"]
+
+        async def online(method: str) -> Device:
+            self._set("joining", f"{device.name}: WiFi details sent ({method})")
+            return await self.cloud.wait_for_device(JOIN_TIMEOUT, token, device.uuid, before)
+
+        try:
+            joined = await async_send_wifi(
+                partial(async_connect, self.hass, device.info.address, device.name),
+                token,
+                self.settings[c.CONF_SSID],
+                self.settings[c.CONF_WIFI_PASSWORD],
+                device.uuid,
+                self.settings[c.CONF_ALLOW_PLAINTEXT],
+                online,
+                steps,
+            )
+        except (CloudError, SetupError):
+            _LOGGER.warning("Steps taken to add %s: %s", device.name, "; ".join(steps))
+            raise
+        _LOGGER.info("Steps taken to add %s: %s", device.name, "; ".join(steps))
         if device.key in self.saved["allowed"]:
             self.saved["allowed"].remove(device.key)
         self.current[joined.id] = joined

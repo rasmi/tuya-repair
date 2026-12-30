@@ -10,7 +10,6 @@ import hashlib
 import json
 import time
 from contextlib import asynccontextmanager
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -82,6 +81,7 @@ class TuyaServers:
         self.down = False
         self.keys = True  # whether the feeder accepts the encrypted method
         self.old_versions = False
+        self.domain = {"mobileApiUrl": "https://a1.tuyaus.com", "regionCode": "UE"}
         self.token_list = True
         self.refuse = set()  # parts of request names
         self.blips = 0
@@ -163,7 +163,7 @@ class TuyaServers:
                 raise Refusal("USER_PASSWD_WRONG")
             assert (body["countryCode"], body["token"]) == ("1", "login1")
             self.sid = f"sid{len(self.asked)}"
-            return {"sid": self.sid, "ecode": "ecode1", "uid": "user1", "domain": {"mobileApiUrl": "https://a1.tuyaus.com"}}
+            return {"sid": self.sid, "ecode": "ecode1", "uid": "user1", "domain": self.domain}
         assert self.sid, action
         if action == "m.life.home.space.list":
             return [{"gid": 77, "name": "Home"}]
@@ -180,7 +180,7 @@ class TuyaServers:
         if action == "thing.m.device.token.create":
             assert body["timeZone"][0] in "+-" and body["timeZone"][3] == ":"
             token = f"tok{len(self.tokens):05d}"
-            self.tokens.append(f"AZ{token}s3cr")
+            self.tokens.append(f"UE{token}s3cr")
             return {"token": token, "secret": "s3cr"}
         if action == "thing.m.device.list.token":
             if not self.token_list:
@@ -238,12 +238,13 @@ class Radio:
         self.servers, self.fw, self.connections = servers, None, 0
         self.paths = [adapter("hci0", -60)]
         self.broken, self.tried = set(), []
+        self.rssi = -50
 
     def adverts(self, *_a, **_k):
         if not self.fw:
             return []
         service, maker = self.fw.advert()
-        return [SimpleNamespace(address="AA:BB", service_data=service, manufacturer_data=maker, rssi=-50, time=time.monotonic())]
+        return [SimpleNamespace(address="AA:BB", service_data=service, manufacturer_data=maker, rssi=self.rssi, time=time.monotonic())]
 
     async def connect(self, _cls, device, _name, disconnected_callback, **_k):
         self.tried.append(device)
@@ -427,8 +428,9 @@ async def test_can_happen_twice(world):
 
 @pytest.mark.parametrize("break_scenes", ["marked", "switched off"])
 async def test_device_removed_before_setup(world, break_scenes):
-    """Only scenes still name it, and nothing tells its model. The owner confirms once."""
+    """Only scenes still name it, nothing tells its model, and it is not close by. The owner confirms once."""
     w = world
+    w.radio.rssi = -80
     w.servers.break_scenes = break_scenes
     w.servers.remove()
     sync(w)
@@ -441,7 +443,7 @@ async def test_device_removed_before_setup(world, break_scenes):
     assert w.radio.connections == 0  # never given the WiFi password unasked
     assert any("Is it yours?" in n for n in notes(w.hass))
     nearby = manager_of(w).state()["nearby"]
-    assert nearby == [{"key": UUID, "signal": -50, "starts_in": None, "maybe": "Unknown device"}]
+    assert nearby == [{"key": UUID, "signal": -80, "starts_in": None, "maybe": "Unknown device"}]
     await act(w, "readd", key=nearby[0]["key"])
     assert manager_of(w).state()["nearby"] == []
     if break_scenes == "marked":
@@ -491,12 +493,27 @@ async def test_model_shows_which_removed_device_is_nearby(world, known_by):
     assert not any("Is it yours?" in n for n in notes(w.hass))
 
 
+async def test_only_removed_device_is_recognized_close_by(world, caplog):
+    """Nothing tells its model, but it is the only one missing and in the same room."""
+    w = world
+    w.servers.remove()
+    sync(w)
+    await add_entry(w)
+    await reset_and_wait(w)
+    assert w.radio.connections == 1 and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+    assert "not recognized" not in caplog.text
+
+
 @pytest.mark.parametrize("reason", ["two removed", "other model", "nothing removed", "excluded"])
 async def test_model_is_not_enough_when_unsure(world, reason):
     w = world
     w.servers.devices[SIBLING] = 0
     if reason == "two removed":
         w.servers.scenes["s1"]["actions"][0] |= {"entityId": "anotherfeederid000006", "devDelMark": True}
+    if reason == "other model":
+        for rule in w.servers.scenes.values():
+            for item in rule["actions"]:
+                item["productId"] = "other"
     if reason != "nothing removed":
         w.servers.remove()
     else:
@@ -504,8 +521,6 @@ async def test_model_is_not_enough_when_unsure(world, reason):
         del w.servers.devices[OLD]
     sync(w)
     await add_entry(w, excluded=[UUID] if reason == "excluded" else [])
-    if reason == "other model":
-        manager_of(w).current[SIBLING] = replace(manager_of(w).current[SIBLING], product_id="other")
     await reset_and_wait(w)
     assert w.radio.connections == 0
 
@@ -869,6 +884,32 @@ async def test_client_only_uses_the_chosen_adapter():
             client._async_get_best_available_backend_and_device("manager")
 
 
+@pytest.mark.parametrize(
+    ("domain", "region"),
+    [
+        ({"mobileApiUrl": "https://a1.tuyaeu.com", "regionCode": "WE"}, "WE"),
+        ({"mobileApiUrl": "https://a1-ueaz.tuyaus.com"}, "UE"),
+        ({"mobileApiUrl": "https://a1.tuyaus.com"}, "AZ"),
+    ],
+)
+async def test_token_names_the_region_of_the_account(world, domain, region):
+    w = world
+    w.servers.domain = domain
+    await add_entry(w)
+    assert (await manager_of(w).cloud.pairing_token("77", None, None)).value.startswith(f"{region}tok")
+
+
+async def test_failure_leaves_the_steps_in_the_log(world, caplog):
+    w = world
+    await add_entry(w)
+    await remove(w)
+    with patch.object(w.servers, "activate"), patch.object(m, "RETRY_AFTER", (300,)):
+        await reset_and_wait(w)
+    steps = next(r.getMessage() for r in caplog.records if "Steps taken to add Feeder" in r.getMessage())
+    assert "region UE" in steps and "connected; protocol" in steps and "sent WiFi details with 0x801b" in steps
+    assert not [x for x in ("pass word", "Home", "s3cr", "tok0", UUID) if x in steps]
+
+
 async def test_home_assistant_log_helps_without_secrets(world, caplog):
     w = world
     caplog.set_level("DEBUG", logger="custom_components.tuya_repair")
@@ -879,7 +920,7 @@ async def test_home_assistant_log_helps_without_secrets(world, caplog):
     ours = [r for r in caplog.records if r.name.startswith("custom_components.tuya_repair")]
     text = "\n".join(r.getMessage() for r in ours)
     assert "m.scene.rule.detail 3.0 failed: nope (code API_OR_API_VERSION_WRONG)" in text
-    assert "m.scene.rule.save 1.0 returned" in text and "Pairing Feeder: model" in text
+    assert "m.scene.rule.save 1.0 returned" in text and "Steps taken to add Feeder: model" in text
     assert len([r for r in ours if r.levelname == "WARNING" and "rule.detail 3.0" in r.getMessage()]) == 1
     secrets = ("hunter", "pass word", "me@example.com", "ecode1", w.servers.sid, "s3cr", "tok0", UUID, "login1")
     assert not [x for x in secrets if x in text]
@@ -918,7 +959,7 @@ async def test_earlier_versions_keep_their_settings(world, version):
     old.add_to_hass(w.hass)
     assert await w.hass.config_entries.async_setup(old.entry_id)
     await w.hass.async_block_till_done(wait_background_tasks=True)
-    assert old.version == 3 and old.data == {
+    assert old.version == 4 and old.data == {
         "account": None, **WIFI, "repair_scenes": True, "allow_plaintext": False, "excluded": ["a"]}
     assert (await act(w, "sign_in", **SIGN_IN))["success"]
     assert len(manager_of(w).devices) == 2

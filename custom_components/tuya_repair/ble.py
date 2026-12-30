@@ -15,7 +15,7 @@ from .cloud import PairingToken
 _LOGGER = logging.getLogger(__name__)
 
 REPLY_TIMEOUT = 5.0
-HOLD_TIME = 15.0
+HOLD_TIME = 120.0
 
 type Connect = Callable[[Callable[[BleakClient], None]], Awaitable[BleakClient]]
 
@@ -29,8 +29,8 @@ class _NoAnswer(SetupError):
 
 
 class _Link:
-    def __init__(self, session: p.Session) -> None:
-        self.session = session
+    def __init__(self, session: p.Session, steps: list[str]) -> None:
+        self.session, self.steps = session, steps
         self.client: BleakClient | None = None
         self.closed = asyncio.Event()
         # None marks a reply that arrived but cannot be read. Some devices
@@ -38,18 +38,22 @@ class _Link:
         self.replies: asyncio.Queue[p.Message | None] = asyncio.Queue()
 
     def on_disconnect(self, _client: BleakClient) -> None:
+        self.steps.append("disconnected")
         self.closed.set()
 
     def on_notify(self, _char: object, data: bytearray) -> None:
         try:
             message = self.session.feed(bytes(data))
         except p.ProtocolError as err:
-            _LOGGER.debug("Unreadable reply: %s", err)
+            self.steps.append(f"unreadable reply ({err})")
             self.replies.put_nowait(None)
             return
         if message:
-            _LOGGER.debug("Reply: mode %d, command %#06x", message.mode, message.command)
-            self.replies.put_nowait(message)
+            if message.command != p.CMD_DEVICE_INFO:  # that one holds a key
+                self.steps.append(f"device sent {message.command:#06x}: {message.data[:8].hex()}")
+            # The network state comes unasked, so it is not an answer to anything.
+            if message.command != p.CMD_NET_STATE:
+                self.replies.put_nowait(message)
 
     async def start(self) -> None:
         assert self.client
@@ -91,38 +95,65 @@ class _Link:
         return bool(done)
 
 
-async def async_send_wifi(
+async def async_send_wifi[T](
     connect: Connect,
     token: PairingToken,
     ssid: str,
     password: str,
     uuid: str | None,
     allow_plaintext: bool,
-) -> str:
-    """Set the device up. Returns which method the device was given."""
+    wait: Callable[[str], Awaitable[T]],
+    steps: list[str],
+) -> T:
+    """Set the device up, and stay connected while waiting for it to come online."""
     payload = p.net_config(token.value, ssid, password)
     if token.auth_key and token.auth_random and uuid:
         try:
-            await _attempt(connect, payload, token, p.compress_uuid(uuid))
+            return await _attempt(connect, payload, token, p.compress_uuid(uuid), wait, steps)
         except _NoAnswer:
             if not allow_plaintext:
                 raise
-            _LOGGER.info("No answer to the encrypted handshake, trying without")
-        else:
-            return "encrypted"
+            steps.append("no answer to the encrypted handshake")
     elif not allow_plaintext:
         raise SetupError("Tuya sent no Bluetooth key and the unencrypted fallback is off")
-    await _attempt(connect, payload, None, None)
-    return "unencrypted"
+    return await _attempt(connect, payload, None, None, wait, steps)
 
 
-async def _attempt(connect: Connect, payload: bytes, token: PairingToken | None, ident: bytes | None) -> None:
+async def _attempt[T](
+    connect: Connect,
+    payload: bytes,
+    token: PairingToken | None,
+    ident: bytes | None,
+    wait: Callable[[str], Awaitable[T]],
+    steps: list[str],
+) -> T:
     encrypted = token is not None
-    link = _Link(p.Session(token.auth_key, token.auth_random) if token else p.Session())
+    link = _Link(p.Session(token.auth_key, token.auth_random) if token else p.Session(), steps)
     try:
         link.client = await connect(link.on_disconnect)
     except (BleakError, TimeoutError) as err:
         raise SetupError(f"could not connect over Bluetooth: {err}") from err
+    try:
+        steps.append("connected")
+        await _hand_over(link, payload, ident, encrypted)
+        online = asyncio.ensure_future(wait("encrypted" if encrypted else "unencrypted"))
+        closed = asyncio.create_task(link.closed.wait())
+        try:
+            await asyncio.wait((online, closed), timeout=HOLD_TIME, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            online.cancel()
+            raise
+        finally:
+            closed.cancel()
+    finally:
+        try:
+            await link.client.disconnect()
+        except (BleakError, TimeoutError):
+            pass
+    return await online
+
+
+async def _hand_over(link: _Link, payload: bytes, ident: bytes | None, encrypted: bool) -> None:
     mode = p.MODE_PAIRING if encrypted else p.MODE_PLAIN
     sent = False
     try:
@@ -135,11 +166,9 @@ async def _attempt(connect: Connect, payload: bytes, token: PairingToken | None,
         if reply is None:
             raise _NoAnswer("the device did not answer the opening message")
         info = p.DeviceInfo.parse(reply.data)
-        _LOGGER.debug(
-            "Device protocol %s, paired: %s, needs certificate: %s",
-            info.protocol,
-            info.bound,
-            info.needs_certificate,
+        link.steps.append(
+            f"protocol {info.protocol[0]}.{info.protocol[1]}, "
+            f"certificate {'wanted' if info.needs_certificate else 'not wanted'}"
         )
         if info.bound:
             raise SetupError("the device says it is already paired")
@@ -159,19 +188,10 @@ async def _attempt(connect: Connect, payload: bytes, token: PairingToken | None,
                 link.replies.get_nowait()
             await link.send(command, data, mode)
             sent = True
+            link.steps.append(f"sent WiFi details with {command:#06x}")
             if await link.answered():
                 break
-        try:
-            async with asyncio.timeout(HOLD_TIME):
-                await link.closed.wait()
-        except TimeoutError:
-            pass
     except (BleakError, TimeoutError, p.ProtocolError) as err:
         # Devices often hang up as soon as they start joining WiFi.
         if not sent:
             raise SetupError(f"Bluetooth setup failed: {err}") from err
-    finally:
-        try:
-            await link.client.disconnect()
-        except (BleakError, TimeoutError):
-            pass

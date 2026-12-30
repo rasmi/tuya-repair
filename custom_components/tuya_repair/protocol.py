@@ -33,6 +33,7 @@ CHARACTERISTICS = (
 
 CMD_DEVICE_INFO = 0x0000
 CMD_PAIR = 0x0001
+CMD_NET_STATE = 0x001E
 CMD_NET_CONFIG = 0x0021
 CMD_CHANNEL = 0x801B
 CHANNEL_NET_CONFIG = 0x0001
@@ -224,11 +225,8 @@ def device_info_request() -> bytes:
 
 def net_config(token: str, ssid: str, password: str) -> bytes:
     """WiFi details plus the token that says whose account to join."""
-    return json.dumps(
-        {"ssid": ssid, "pwd": password, "token": token},
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode()
+    details = {"token": token, "ssid": ssid, "pwd": password}
+    return json.dumps(details, separators=(",", ":"), ensure_ascii=False).encode() + b"\0"
 
 
 def channel_net_config(payload: bytes) -> bytes:

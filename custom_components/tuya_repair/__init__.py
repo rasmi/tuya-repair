@@ -46,4 +46,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: RepairConfigEntry) -> 
         )
         if "uuid" in old:  # version 1 saved a single device in another form
             await RepairManager.store(hass, entry).async_remove()
+    if entry.version < 4:
+        # Devices need the account's region, which Tuya only gives when signing in.
+        hass.config_entries.async_update_entry(entry, data=entry.data | {c.CONF_ACCOUNT: None}, version=4)
     return True

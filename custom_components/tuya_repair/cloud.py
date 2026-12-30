@@ -34,7 +34,8 @@ SERVERS = {
     "in": "https://a1.tuyain.com/api.json",
 }
 # What a pairing token starts with, by server.
-REGIONS = {"tuyaus": "AZ", "tuyaeu": "EU", "tuyacn": "AY", "tuyain": "IN"}
+# Only for when Tuya leaves the region out. The more specific hosts come first.
+REGIONS = {"ueaz": "UE", "weaz": "WE", "tuyaus": "AZ", "tuyaeu": "EU", "tuyacn": "AY", "tuyain": "IN"}
 SIGNED_OUT = ("USER_SESSION_INVALID", "USER_SESSION_LOSS", "USER_SESSION_EXPIRED", "SESSION_INVALID")
 # Fields that describe a routine. The rest of what Tuya returns is its own bookkeeping.
 ROUTINE_FIELDS = (
@@ -256,9 +257,18 @@ class TuyaCloud:
         result = await self._send(account, *request, None)
         if not isinstance(result, dict) or not (result.get("sid") and result.get("ecode")):
             raise CloudError("unreadable", "Tuya did not complete the sign-in")
-        if url := (result.get("domain") or {}).get("mobileApiUrl"):
+        domain = result.get("domain") or {}
+        if url := domain.get("mobileApiUrl"):
             account["server"] = url.rstrip("/") + "/api.json"
+        region = str(domain.get("regionCode") or "")
+        account["region"] = region if len(region) == 2 else _region_of(account["server"])
+        _LOGGER.info("Account region %s (given by Tuya: %s)", account["region"], region or "no")
         self.account = account | {key: str(result.get(key) or "") for key in ("sid", "ecode", "uid")}
+
+    @property
+    def region(self) -> str:
+        """The part of a pairing token that tells a device which Tuya servers to use."""
+        return (self.account or {}).get("region", "")
 
     @callback
     def sign_out(self) -> None:
@@ -287,7 +297,7 @@ class TuyaCloud:
         body = {"timeZone": f"{now[:3]}:{now[3:]}", "timeZoneId": self._hass.config.time_zone}
         action = "thing.m.device.token.create"
         token = await self._first_of(home_id, (action, "2.0", body), (action, "1.0", body))
-        value, short = _token(token, (self.account or {}).get("server", ""))
+        value, short = _token(token, self.region)
         extra: Any = None
         if uuid:
             named = {"uuid": uuid} | ({"mac": address} if address else {})
@@ -345,7 +355,7 @@ class TuyaCloud:
             except CloudError:
                 pass  # it may well have joined, so one bad reply is no reason to give up
             if time.monotonic() >= deadline:
-                raise CloudError("timeout", "it did not come online; check the WiFi name and password")
+                raise CloudError("timeout", "it got the WiFi details but did not come online")
             await asyncio.sleep(interval)
 
     # Routines
@@ -441,11 +451,14 @@ def _device(raw: dict[str, Any], home_id: str) -> Device:
     )
 
 
-def _token(raw: Any, server: str) -> tuple[str, str]:
+def _region_of(server: str) -> str:
+    return next((region for host, region in REGIONS.items() if host in server), "AZ")
+
+
+def _token(raw: Any, region: str) -> tuple[str, str]:
     """The token a device needs, and the part of it Tuya looks it up by."""
     if isinstance(raw, dict) and raw.get("token") and raw.get("secret"):
-        region = raw.get("region") or next((r for host, r in REGIONS.items() if host in server), "AZ")
-        return f"{region}{raw['token']}{raw['secret']}", raw["token"]
+        return f"{raw.get('region') or region}{raw['token']}{raw['secret']}", raw["token"]
     text = raw.get("token") if isinstance(raw, dict) else raw
     if isinstance(text, str) and len(text) > 10:  # region, token and secret in one
         return text, text[2:10]

@@ -12,7 +12,7 @@ from . import const as c
 class RepairConfigFlow(ConfigFlow, domain=c.DOMAIN):
     """Adds the page without asking anything."""
 
-    VERSION = 3
+    VERSION = 4
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Finish at once."""
