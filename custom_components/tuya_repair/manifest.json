@@ -11,5 +11,5 @@
   "issue_tracker": "https://github.com/rasmi/tuya-repair/issues",
   "requirements": ["tuya-mobile==1.2.0"],
   "single_config_entry": true,
-  "version": "0.6.2"
+  "version": "0.6.3"
 }

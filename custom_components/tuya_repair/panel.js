@@ -54,6 +54,13 @@ const STYLE = `
   .menu { border: 0; padding: 0 8px; font-size: 22px; }
 `;
 
+function countdown(until) {
+  const left = Math.ceil((until - Date.now()) / 1000);
+  if (left <= 0) return "Starting…";
+  if (left > 90) return `Re-adding in ${Math.ceil(left / 60)} minutes.`;
+  return `Re-adding in ${left} second${left === 1 ? "" : "s"}.`;
+}
+
 const DEVICE = { online: ["good", "Online"], offline: ["warn", "Offline"], removed: ["bad", "Removed"] };
 const BUSY = { pairing: "Pairing over Bluetooth", joining: "Joining WiFi", repairing: "Repairing routines" };
 
@@ -84,11 +91,17 @@ class TuyaRepairPanel extends HTMLElement {
   }
 
   connectedCallback() {
+    this._clock = setInterval(() => {
+      for (const node of this._root.querySelectorAll("[data-until]")) {
+        node.textContent = countdown(Number(node.dataset.until));
+      }
+    }, 250);
     if (this._hass) this._subscribe();
     this._render();
   }
 
   disconnectedCallback() {
+    clearInterval(this._clock);
     if (this._stop) this._stop.then((stop) => stop(), () => {});
     this._stop = null;
   }
@@ -97,6 +110,12 @@ class TuyaRepairPanel extends HTMLElement {
     if (this._stop || !this.isConnected) return;
     this._stop = this._hass.connection.subscribeMessage(
       (event) => {
+        const now = Date.now();
+        for (const account of event.accounts) {
+          for (const device of [...account.nearby, ...account.devices, ...account.routines.flatMap((r) => r.devices)]) {
+            device.until = device.starts_in == null ? null : now + device.starts_in * 1000;
+          }
+        }
         this._accounts = event.accounts;
         this._render();
       },
@@ -249,9 +268,17 @@ class TuyaRepairPanel extends HTMLElement {
     return el("span", { className: `state ${kind}`, textContent: text });
   }
 
+  _until(account, device) {
+    if (!device.until || account.status in BUSY) return null;
+    const node = el("span", { textContent: countdown(device.until) });
+    node.dataset.until = device.until;
+    return node;
+  }
+
   _row(name, note, ...rest) {
+    const notes = [note].flat().filter(Boolean);
     return el("div", { className: "row" },
-      el("div", { className: "main" }, name, note ? el("div", { className: "note", textContent: note }) : null),
+      el("div", { className: "main" }, name, notes.length ? el("div", { className: "note" }, ...notes) : null),
       ...rest);
   }
 
@@ -268,14 +295,15 @@ class TuyaRepairPanel extends HTMLElement {
     else if (device.state === "removed") note = "Not in pairing mode.";
     if (device.key && !device.automatic && !device.sub) note = `Excluded. ${note}`;
     const show = device.key && !device.sub && (device.state === "removed" || device.waiting);
-    return this._row(device.name, note, this._state(DEVICE[device.state]), show
+    return this._row(device.name, [note, note ? " " : "", this._until(account, device)], this._state(DEVICE[device.state]), show
       ? this._button(`readd-${device.key}`, "Re-add", account, "readd", { key: device.key }, `${device.name} is back.`)
       : null);
   }
 
   _nearby(account, device) {
     return this._row("New Tuya device nearby",
-      `Not on your account. ${device.maybe ? `Could be ${device.maybe}. ` : ""}Adding it shares your WiFi details with it. Signal: ${device.signal} dBm.`,
+      [`Not on your account. ${device.maybe ? `Could be ${device.maybe}. ` : ""}Adding it shares your WiFi details with it. Signal: ${device.signal} dBm. `,
+        this._until(account, device)],
       this._state(["warn", "In pairing mode"]),
       this._button(`readd-${device.key}`, "It's mine, add it", account, "readd", { key: device.key }, "The device was added."));
   }
@@ -284,7 +312,7 @@ class TuyaRepairPanel extends HTMLElement {
     const id = `fix-${routine.id}-${device.id}`;
     if (device.waiting) {
       return el("div", { className: "fix" },
-        el("span", { className: "note", textContent: `${device.name} was removed and is ready to be re-added.` }),
+        el("span", { className: "note" }, `${device.name} was removed and is in pairing mode. `, this._until(account, device)),
         this._button(id, "Re-add and repair", account, "readd", { key: device.waiting }, `${device.name} is back.`));
     }
     const near = account.nearby.filter((other) => other.maybe === device.name);

@@ -4,6 +4,7 @@ Only the far ends are stand-ins: Tuya's servers, and the radio. The feeder is
 Tuya's own device code.
 """
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -433,7 +434,7 @@ async def test_device_removed_before_setup(world, break_scenes):
     assert w.radio.connections == 0  # never given the WiFi password unasked
     assert any("Is it yours?" in n for n in notes(w.hass))
     nearby = manager_of(w).state()["nearby"]
-    assert nearby == [{"key": UUID, "signal": -50, "maybe": "Unknown device"}]
+    assert nearby == [{"key": UUID, "signal": -50, "starts_in": None, "maybe": "Unknown device"}]
     await act(w, "readd", key=nearby[0]["key"])
     assert manager_of(w).state()["nearby"] == []
     if break_scenes == "marked":
@@ -524,7 +525,7 @@ async def test_scenes_of_a_device_replaced_before_setup(world):
     await add_entry(w)
     routine = manager_of(w).state()["routines"][0]
     assert routine["name"] == "Breakfast"
-    assert routine["devices"] == [{"id": OLD, "name": "Unknown device", "state": "removed", "waiting": None,
+    assert routine["devices"] == [{"id": OLD, "name": "Unknown device", "state": "removed", "waiting": None, "starts_in": None,
                                    "fits": [{"id": NEW, "name": "Feeder"}]}]
     assert (await act(w, "replace", old_id=OLD, new_id=NEW))["success"]
     assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
@@ -783,6 +784,27 @@ async def test_sign_out_forgets_the_account(world):
     assert not state["signed_in"] and state["devices"] == [] and state["routines"] == []
     entry = w.hass.config_entries.async_entries(c.DOMAIN)[0]
     assert entry.data["account"] is None and entry.data["ssid"] == "Home"
+
+
+async def test_countdown_and_start_on_time(world):
+    w = world
+    assert m.CHECK_EVERY.total_seconds() == 5
+    await add_entry(w)
+    await remove(w)
+    w.radio.fw = Firmware()
+    manager = manager_of(w)
+    with patch.object(m, "SETTLE", 0.5):
+        manager._look()
+        state = manager.state()
+        feeder = next(d for d in state["devices"] if d["name"] == "Feeder")
+        assert 0.3 < feeder["starts_in"] <= 0.5
+        assert state["routines"][0]["devices"][0]["starts_in"] == pytest.approx(feeder["starts_in"])
+        assert next(d for d in state["devices"] if d["name"] == "Lamp")["starts_in"] is None
+        await asyncio.sleep(0.25)
+        assert w.radio.connections == 0
+        await asyncio.sleep(0.5)
+        await w.hass.async_block_till_done(wait_background_tasks=True)
+    assert w.radio.connections == 1 and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
 
 
 async def test_log_can_be_cleared(world):

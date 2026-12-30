@@ -20,7 +20,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
 from . import const as c
@@ -39,10 +39,9 @@ from .scenes import (
 
 _LOGGER = logging.getLogger(__name__)
 
-CHECK_EVERY = timedelta(seconds=30)
+CHECK_EVERY = timedelta(seconds=5)
 REFRESH_EVERY = timedelta(minutes=30)
-# Long enough that a phone can finish pairing first if someone is doing that.
-SETTLE = 120
+SETTLE = 30  # lets someone who is using their phone go first
 STALE = 90
 RETRY_AFTER = (300, 900, 3600)
 REPAIR_TRIES = 8
@@ -100,6 +99,7 @@ class RepairManager:
         self._not_before: dict[str, float] = {}
         self._asked: set[str] = set()
         self._repair_at = 0.0
+        self._timer: Callable[[], None] | None = None
         self._tuya_ids: frozenset[str] | None = None
 
     @staticmethod
@@ -169,6 +169,7 @@ class RepairManager:
                 )
             )
         self.entry.async_on_unload(async_track_time_interval(self.hass, self._check, CHECK_EVERY))
+        self.entry.async_on_unload(self._stop_timer)
         self.entry.async_on_unload(async_track_time_interval(self.hass, self.async_refresh, REFRESH_EVERY))
         self.entry.async_create_background_task(self.hass, self.async_refresh(), "tuya_repair first look")
 
@@ -332,6 +333,7 @@ class RepairManager:
                     self._notify(
                         f"nearby_{device.key}", "A Tuya device nearby is in pairing mode. Is it yours?"
                     )
+        self._plan()
         ours = any(self._may_add(w) for w in found.values())
         if ours and self.status == "watching":
             self._set("ready_to_pair")
@@ -402,14 +404,28 @@ class RepairManager:
         if any(self._due(w, now) for w in self.waiting.values()):
             self.entry.async_create_background_task(self.hass, self._readd_due(), "tuya_repair re-add")
 
+    def _starts_in(self, device: Waiting, now: float) -> float | None:
+        """Seconds until a device is added without being asked, if it will be."""
+        if not (self.cloud.signed_in and self.settings[c.CONF_SSID] and self._may_add(device)):
+            return None
+        return max(0.0, device.since + SETTLE - now, self._not_before.get(device.key, 0) - now)
+
     def _due(self, device: Waiting, now: float) -> bool:
-        return (
-            self.cloud.signed_in
-            and self._may_add(device)
-            and now - device.since >= SETTLE
-            and now >= self._not_before.get(device.key, 0)
-            and bool(self.settings[c.CONF_SSID])
-        )
+        return self._starts_in(device, now) == 0
+
+    @callback
+    def _stop_timer(self) -> None:
+        if self._timer:
+            self._timer()
+        self._timer = None
+
+    @callback
+    def _plan(self) -> None:
+        """Check again at the moment the next device is due."""
+        self._stop_timer()
+        now = time.monotonic()
+        if waits := [wait for w in self.waiting.values() if (wait := self._starts_in(w, now))]:
+            self._timer = async_call_later(self.hass, min(waits) + 0.05, self._check)
 
     async def async_refresh(self, _now: datetime | None = None) -> None:
         """Compare the account with what was there before."""
@@ -751,6 +767,8 @@ class RepairManager:
             )
         missing = self._missing()
         waiting = {i: k for k in self.waiting.keys() & self.devices.keys() for i in self._ids(k)}
+        now = time.monotonic()
+        starts = {w.key: self._starts_in(w, now) for w in self.waiting.values()}
         nearby = {w.replaces: w.key for w in self.waiting.values() if w.replaces}
         waiting |= nearby
         unmatched = []
@@ -769,6 +787,8 @@ class RepairManager:
                     "sub": False,
                 }
             )
+        for shown in devices:
+            shown["starts_in"] = starts.get(shown["key"])
         order = ("removed", "offline", "online")
         by_name = sorted(self.current.values(), key=lambda d: d.name.casefold())
         return {
@@ -788,6 +808,7 @@ class RepairManager:
                 {
                     "key": w.key,
                     "signal": w.info.rssi,
+                    "starts_in": starts[w.key],
                     "maybe": unmatched[0] if len(unmatched) == 1 else None,
                 }
                 for w in self.waiting.values()
@@ -805,6 +826,7 @@ class RepairManager:
                             "name": states.get(device_id, ("Shared device", ""))[0],
                             "state": states.get(device_id, ("", "shared"))[1],
                             "waiting": waiting.get(device_id),
+                            "starts_in": starts.get(waiting.get(device_id, "")),
                             "fits": [
                                 {"id": d.id, "name": d.name}
                                 for d in by_name
