@@ -112,6 +112,16 @@ class Device:
     active_time: int
 
 
+@dataclass(frozen=True)
+class Room:
+    """A room in a home."""
+
+    id: str
+    name: str
+    home_id: str
+    devices: set[str]  # their IDs
+
+
 class TuyaCloud:
     """One Smart Life account."""
 
@@ -303,16 +313,19 @@ class TuyaCloud:
             found += [_device(raw, home_id) for raw in _rows(listed) if raw.get("devId")]
         return found
 
-    async def rooms(self) -> dict[str, str]:
-        """The room each device is in, by device ID."""
-        found: dict[str, str] = {}
-        for home_id in await self.homes():
-            for room in _rows(await self._call("thing.m.room.list", "3.0", {"gid": int(home_id)})):
-                inside = [row for row in _rows(room.get("ids")) if row.get("type") == IS_DEVICE]
-                found |= {
-                    str(row["id"]): str(room["id"]) for row in inside if row.get("id") and room.get("id")
-                }
-        return found
+    async def rooms(self) -> list[Room]:
+        """Every room in every home."""
+        return [
+            Room(
+                id=str(row["id"]),
+                name=str(row.get("name") or ""),
+                home_id=home_id,
+                devices={str(d.get("id")) for d in _rows(row.get("ids")) if d.get("type") == IS_DEVICE},
+            )
+            for home_id in await self.homes()
+            for row in _rows(await self._call("thing.m.room.list", "3.0", {"gid": int(home_id)}))
+            if row.get("id")
+        ]
 
     async def rename(self, device_id: str, name: str) -> None:
         """Give a device a name."""

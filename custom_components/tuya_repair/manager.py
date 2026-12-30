@@ -16,6 +16,7 @@ from homeassistant.components import bluetooth, persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
@@ -24,7 +25,7 @@ from homeassistant.helpers.storage import Store
 from . import const as c
 from .adapters import async_connect
 from .ble import SetupError, async_send_wifi
-from .cloud import SCENE, CloudError, Device, SignedOutError, TuyaCloud
+from .cloud import SCENE, CloudError, Device, Room, SignedOutError, TuyaCloud
 from .protocol import (
     MANUFACTURER_ID,
     SERVICE_A201,
@@ -105,6 +106,7 @@ class RepairManager:
         self.waiting: dict[str, Waiting] = {}
         self.saved: dict[str, Any] = {}
         self.current: dict[str, Device] = {}  # by Tuya ID
+        self.rooms: list[Room] = []
         self.rules: list[dict[str, Any]] = []  # scenes as Tuya has them now
         self.refused: dict[str, str] = {}
         self.checked: float | None = None
@@ -252,6 +254,7 @@ class RepairManager:
     def _forget(self) -> None:
         self.saved = self._nothing_saved()
         self.current, self.rules, self.refused, self.checked = {}, [], {}, None
+        self.rooms = []
 
     @callback
     def _sign_in_ended(self) -> None:
@@ -625,15 +628,16 @@ class RepairManager:
             else:
                 self._remember(device)
         try:
-            rooms = await self.cloud.rooms()
+            self.rooms = await self.cloud.rooms()
         except SignedOutError:
             raise
         except CloudError:
             pass  # the rooms from last time still count
         else:
             for record in self.devices.values():
-                if record["id"] in self.current:
-                    record["room_id"] = rooms.get(record["id"])
+                room = self._room_with({record["id"]})
+                if room or record["id"] in self.current:
+                    record["room_id"] = room and room.id
         for uuid, record in self.devices.items():
             if uuid not in present and not record["removed"]:
                 record["removed"] = True
@@ -808,13 +812,41 @@ class RepairManager:
                 joined = replace(joined, name=device.name)
             except CloudError as err:
                 _LOGGER.warning("The device's name could not be restored: %s", err)
-        record = self.devices.get(joined.uuid, {})
-        if (room_id := record.get("room_id")) and record["home_id"] == joined.home_id:
+        if (room := self._old_room(joined, device.replaces)) is None:
+            _LOGGER.info("The room the device was in is not known")
+        elif joined.id not in room.devices:
             try:
-                await self.cloud.put_in_room(joined.id, room_id)
+                await self.cloud.put_in_room(joined.id, room.id)
             except CloudError as err:
                 _LOGGER.warning("The device's room could not be restored: %s", err)
         return joined
+
+    def _room_with(self, device_ids: set[str]) -> Room | None:
+        return next((room for room in self.rooms if room.devices & device_ids), None)
+
+    def _old_room(self, joined: Device, replaces: str | None) -> Room | None:
+        """The room a device was in: the last one seen, where Tuya still lists it, or its area here."""
+        record = self.devices.get(joined.uuid)
+        old_ids = {record["id"], *record["old_ids"]} if record else {replaces} if replaces else set()
+        last = record and record.get("room_id")
+        room = next((r for r in self.rooms if r.id == last), None) or self._room_with(old_ids)
+        if room is None and (area := self._old_area(old_ids)):
+            named = [
+                r
+                for r in self.rooms
+                if r.home_id == joined.home_id and r.name.strip().casefold() == area.strip().casefold()
+            ]
+            room = named[0] if len(named) == 1 else None
+        return room if room and room.home_id == joined.home_id else None
+
+    def _old_area(self, device_ids: set[str]) -> str | None:
+        """The Home Assistant area of a device, which is remembered after the device is deleted."""
+        registry, names = dr.async_get(self.hass), {(c.TUYA_DOMAIN, i) for i in device_ids}
+        for device in (*registry.devices.values(), *registry.deleted_devices.values()):
+            if device.identifiers & names and device.area_id:
+                area = ar.async_get(self.hass).async_get_area(device.area_id)
+                return area.name if area else None
+        return None
 
     def _likely_home(self) -> str | None:
         """The home whose scenes are missing a device."""

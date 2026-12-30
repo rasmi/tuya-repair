@@ -19,6 +19,8 @@ from bleak.exc import BleakError
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from homeassistant.components.bluetooth import BaseHaRemoteScanner
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from tuya_mobile import PurePythonTuyaSigner, TuyaMobileApp, get_mobile_app_profile
 from tuya_mobile.client import canonical_string
@@ -92,6 +94,7 @@ class TuyaServers:
         self.homeless, self.no_home, self.refused = set(), {}, None
         self.names = dict(NAMES)
         self.rooms = {OLD: 501, LAMP: 502}
+        self.rooms_kept = False  # whether rooms still list removed devices
         self.blips = 0
         self.fail_scene_writes = 0
         self.saved = []  # routines as they were sent
@@ -113,7 +116,8 @@ class TuyaServers:
     def remove(self, device_id=OLD):
         """Scenes stay and name the old device, marked or not, on or off, or lose its parts."""
         del self.devices[device_id]
-        self.rooms.pop(device_id, None)
+        if not self.rooms_kept:
+            self.rooms.pop(device_id, None)
         for rule in self.scenes.values():
             if device_id not in [i["entityId"] for i in rule["conditions"] + rule["actions"]]:
                 continue
@@ -953,6 +957,30 @@ async def test_name_and_room_come_back(world, refuse):
     assert w.servers.names[NEW] == ("F13-W" if refuse == "name.update" else "Poe feeder")
     assert w.servers.rooms.get(NEW) == (None if refuse in ("relation.save", "room.list") else 501)
     assert w.servers.rooms[LAMP] == 502 and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+
+
+@pytest.mark.parametrize("known_from", ["tuya", "device", "deleted device", None])
+async def test_room_of_a_device_removed_before_setup(world, known_from):
+    w = world
+    for rule in w.servers.scenes.values():
+        for item in rule["actions"]:
+            if item["entityId"] == OLD:
+                item |= {"entityName": "Poe feeder", "productId": PID}
+    w.servers.names[NEW] = "F13-W"
+    w.servers.rooms_kept = known_from == "tuya"
+    if known_from and known_from != "tuya":
+        area = ar.async_get(w.hass).async_create("room 501")
+        devices = dr.async_get(w.hass)
+        device = devices.async_get_or_create(config_entry_id=w.tuya.entry_id, identifiers={("tuya", OLD)})
+        devices.async_update_device(device.id, area_id=area.id)
+        if known_from == "deleted device":
+            devices.async_remove_device(device.id)
+    w.servers.remove()
+    sync(w)
+    await add_entry(w)
+    await reset_and_wait(w)
+    assert w.servers.names[NEW] == "Poe feeder" and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+    assert w.servers.rooms.get(NEW) == (501 if known_from else None)
 
 
 async def test_token_is_tied_to_the_home(world):
