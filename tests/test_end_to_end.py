@@ -94,6 +94,8 @@ class TuyaServers:
         self.homeless, self.no_home, self.refused = set(), {}, None
         self.names = dict(NAMES)
         self.rooms = {OLD: 501, LAMP: 502}
+        self.favorites = {OLD: 3, LAMP: 2}  # the size of each card
+        self.stubborn = False  # whether routines keep showing a returned device as removed
         self.rooms_kept = False  # whether rooms still list removed devices
         self.blips = 0
         self.fail_scene_writes = 0
@@ -116,6 +118,7 @@ class TuyaServers:
     def remove(self, device_id=OLD):
         """Scenes stay and name the old device, marked or not, on or off, or lose its parts."""
         del self.devices[device_id]
+        self.favorites.pop(device_id, None)
         if not self.rooms_kept:
             self.rooms.pop(device_id, None)
         for rule in self.scenes.values():
@@ -216,6 +219,16 @@ class TuyaServers:
             assert body["groupId"] == 77
             self.devices[body["devId"]] = self.no_home.pop(body["devId"])
             return True
+        if action == "m.life.app.home.page.card.list":
+            assert version == "2.9" and body["gid"] == 77 and body["cardTypes"] == "diyHome"
+            cards = [{"cardType": 7, "cardContentId": i, "cardStyle": style, "cardId": 1} for i, style in self.favorites.items()]
+            return {"list": [{"cardType": 4, "cardContentId": "s1", "cardStyle": 1}, *cards], "errorCode": ""}
+        if action == "m.life.app.home.page.card.add":
+            assert version == "1.4" and body["spaceId"] == 77
+            [card] = json.loads(body["cardAdds"])
+            assert card["cardType"] == 7 and card["cardContentId"] in self.devices and card["cardContentId"] not in self.favorites
+            self.favorites[card["cardContentId"]] = card["cardStyle"]
+            return {"processSuccess": True}
         if action == "thing.m.room.list":
             assert (version, body) == ("3.0", {"gid": 77})
             return [{"id": room, "name": f"Room {room}", "ids": [{"id": "9", "type": 5}, *(
@@ -265,6 +278,8 @@ class TuyaServers:
             assert item["entityId"] in {*self.devices, "timer"}, item
             assert not item.get("devDelMark"), item
             item.setdefault("id", "fresh")
+            if self.stubborn and item["entityId"] == OLD:
+                item["devDelMark"] = True
         self.scenes[rule["id"]] = {**self.scenes[rule["id"]], **rule}
         if self.save_switches_off:
             self.scenes[rule["id"]]["enabled"] = False
@@ -647,7 +662,7 @@ async def test_scenes_of_a_device_replaced_before_setup(world):
     await add_entry(w)
     routine = manager_of(w).state()["routines"][0]
     assert routine["name"] == "Breakfast"
-    assert routine["devices"] == [{"id": OLD, "name": "Unknown device", "state": "removed", "waiting": None, "starts_in": None,
+    assert routine["devices"] == [{"id": OLD, "name": "Unknown device", "state": "removed", "waiting": None, "back": False, "starts_in": None,
                                    "fits": [{"id": NEW, "name": "Feeder"}]}]
     assert (await act(w, "replace", old_id=OLD, new_id=NEW))["success"]
     assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
@@ -945,7 +960,7 @@ async def test_device_added_without_a_home_is_put_in_one(world, caplog):
     assert "Tuya's answer about the device: 1 added, 0 refused" in caplog.text and NEW not in caplog.text
 
 
-@pytest.mark.parametrize("refuse", [None, "name.update", "relation.save", "room.list"])
+@pytest.mark.parametrize("refuse", [None, "name.update", "relation.save", "room.list", "card.add", "card.list"])
 async def test_name_and_room_come_back(world, refuse):
     w = world
     w.servers.names |= {OLD: "Poe feeder", NEW: "F13-W"}
@@ -956,10 +971,13 @@ async def test_name_and_room_come_back(world, refuse):
     await tick(w, 3)
     assert w.servers.names[NEW] == ("F13-W" if refuse == "name.update" else "Poe feeder")
     assert w.servers.rooms.get(NEW) == (None if refuse in ("relation.save", "room.list") else 501)
+    assert w.servers.favorites.get(NEW) == (None if refuse and "card" in refuse else 3)
+    problem = {"name.update": "renamed", "relation.save": "put in Room 501", "card.add": "added to the favorites"}.get(refuse)
+    assert not problem or any(problem in text for text in log(w))
     assert w.servers.rooms[LAMP] == 502 and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
 
 
-@pytest.mark.parametrize("known_from", ["tuya", "device", "deleted device", None])
+@pytest.mark.parametrize("known_from", ["tuya", "device", None])
 async def test_room_of_a_device_removed_before_setup(world, known_from):
     w = world
     for rule in w.servers.scenes.values():
@@ -973,14 +991,83 @@ async def test_room_of_a_device_removed_before_setup(world, known_from):
         devices = dr.async_get(w.hass)
         device = devices.async_get_or_create(config_entry_id=w.tuya.entry_id, identifiers={("tuya", OLD)})
         devices.async_update_device(device.id, area_id=area.id)
-        if known_from == "deleted device":
-            devices.async_remove_device(device.id)
     w.servers.remove()
     sync(w)
     await add_entry(w)
     await reset_and_wait(w)
     assert w.servers.names[NEW] == "Poe feeder" and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
     assert w.servers.rooms.get(NEW) == (501 if known_from else None)
+    assert ("Poe feeder has no room, because its earlier one is not known." in log(w)) == (not known_from)
+    assert w.servers.favorites[NEW] == 2
+
+
+async def test_choice_of_room_and_favorites_is_kept(world):
+    w = world
+    del w.servers.rooms[OLD], w.servers.favorites[OLD]
+    await add_entry(w)
+    await remove(w)
+    await reset_and_wait(w)
+    assert w.servers.feeds(NEW) and NEW not in w.servers.rooms and NEW not in w.servers.favorites
+    assert not any("room" in text for text in log(w))
+
+
+async def test_device_removed_before_setup_returns_with_its_old_id(world):
+    """As with a real feeder: Tuya gives the same ID, but routines go on showing it as removed."""
+    w = world
+    for rule in w.servers.scenes.values():
+        for item in rule["actions"]:
+            if item["entityId"] == OLD:
+                item |= {"entityName": "Poe feeder", "productId": PID}
+    w.servers.return_id = OLD
+    w.servers.remove()
+    sync(w)
+    await add_entry(w)
+    await reset_and_wait(w)
+    assert w.servers.feeds(OLD) == ["Breakfast", "Dinner"] and len(w.servers.saved) == 2
+    assert not any(i.get("devDelMark") for r in w.servers.scenes.values() for i in r["actions"])
+    assert "Routine “Breakfast” was repaired with Poe feeder." in log(w)
+    assert all(d["state"] == "online" and not d["back"] for r in manager_of(w).state()["routines"] for d in r["devices"])
+
+
+def mark(w):
+    for item in w.servers.scenes["s1"]["actions"]:
+        item["devDelMark"] = True
+
+
+async def test_routine_left_broken_is_repaired_at_the_next_check(world):
+    w = world
+    mark(w)
+    await add_entry(w)
+    await tick(w)
+    assert "Routine “Breakfast” was repaired with Feeder." in log(w) and len(w.servers.saved) == 1
+    assert not w.servers.scenes["s1"]["actions"][0].get("devDelMark")
+
+
+async def test_page_shows_a_routine_that_still_has_a_removed_device(world):
+    w = world
+    await add_entry(w, repair_scenes=False)
+    mark(w)
+    assert "Routine “Breakfast” needs repair." in (await act(w, "refresh"))["result"]["message"]
+    [device] = manager_of(w).state()["routines"][0]["devices"]
+    assert (device["state"], device["back"]) == ("removed", True) and not w.servers.saved
+    assert (await act(w, "replace", old_id=OLD, new_id=OLD))["success"]
+    [device] = manager_of(w).state()["routines"][0]["devices"]
+    assert (device["state"], device["back"]) == ("online", False)
+
+
+async def test_routine_that_stays_broken_is_not_saved_forever(world, caplog):
+    w = world
+    w.servers.stubborn = True
+    mark(w)
+    await add_entry(w)
+    for _ in range(3):
+        await tick(w)
+        await manager_of(w).async_refresh()
+    assert len(w.servers.saved) == m.MARK_TRIES
+    assert manager_of(w).state()["routines"][0]["devices"][0]["state"] == "removed"
+    assert any("still shows the device as removed" in text for text in log(w))
+    ours = " ".join(r.getMessage() for r in caplog.records if r.name.startswith("custom_components"))
+    assert "dpIssue (removed)" in ours and OLD not in ours
 
 
 async def test_token_is_tied_to_the_home(world):

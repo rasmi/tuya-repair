@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 from .cloud import AUTOMATION, CloudError, SignedOutError, TuyaCloud
 
+_LOGGER = logging.getLogger(__name__)
 VERIFY_DELAY = 3
 LISTS = ("conditions", "statusConditions", "actions")
 # The kinds of condition (entityType) and action that the Smart Life app ties to a device.
@@ -154,7 +156,19 @@ async def _repair(cloud: TuyaCloud, rule: Rule, old_id: str, new_id: str) -> str
     if _wrong(after, wanted):
         await asyncio.sleep(VERIFY_DELAY)
         after = await cloud.scene(rule)
-    return _wrong(after, wanted)
+    if problem := _wrong(after, wanted):
+        _LOGGER.warning("Routine as sent: %s. As Tuya has it now: %s", _outline(wanted), _outline(after))
+    return problem
+
+
+def _outline(rule: Rule) -> str:
+    """The parts of a scene without anything that identifies its devices."""
+    marks = {None: "", True: " (removed)", False: " (present)"}
+    return ", ".join(
+        str(part.get("actionExecutor") or f"condition {part.get('entityType')}")
+        + marks.get(part.get("devDelMark"), "")
+        for part in _parts(rule)
+    )
 
 
 def _wrong(rule: Rule, wanted: Rule) -> str | None:

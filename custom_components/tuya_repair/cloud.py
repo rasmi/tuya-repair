@@ -59,6 +59,7 @@ CONDITION_FIELDS = (
 )
 SCENE, AUTOMATION = 1, 2  # ruleGenre
 IS_ROOM, IS_DEVICE = 4, 6  # how Tuya numbers them
+DEVICE_CARD, CARD_STYLE, CARD_VERSION = 7, 2, 55  # the app's home page
 POLL_EVERY = 5
 # Why Tuya refuses a device that reached it.
 REFUSALS = {
@@ -335,6 +336,46 @@ class TuyaCloud:
         """Put a device in a room."""
         body = {"bizId": device_id, "bizType": IS_DEVICE, "parentId": int(room_id), "parentType": IS_ROOM}
         await self._call("thing.m.device.relation.save", "1.0", body)
+
+    async def favorites(self) -> dict[str, int]:
+        """The devices on the app's home page, with the size of their cards."""
+        found: dict[str, int] = {}
+        for home_id in await self.homes():
+            home = int(home_id)
+            query = {
+                "gid": home,
+                "cardTypes": "diyHome",
+                "weatherInfo": json.dumps({"gid": home, "lat": "", "lon": ""}),
+                "cloudApiVersion": CARD_VERSION,
+                "isGray": False,
+            }
+            listed = await self._call("m.life.app.home.page.card.list", "2.9", query, home_id)
+            cards = _rows(listed.get("list") if isinstance(listed, dict) else listed)
+            found |= {
+                str(card["cardContentId"]): int(card.get("cardStyle") or CARD_STYLE)
+                for card in cards
+                if card.get("cardType") == DEVICE_CARD and card.get("cardContentId")
+            }
+        return found
+
+    async def add_favorite(self, device_id: str, home_id: str, style: int) -> None:
+        """Show a device on the app's home page."""
+        card = {
+            "cardType": DEVICE_CARD,
+            "cardStyle": style,
+            "cardContentId": device_id,
+            "cardId": 0,
+            "sortNum": 0,
+        }
+        body = {
+            "spaceId": int(home_id),
+            "cardAdds": json.dumps([card]),
+            "cloudApiVersion": CARD_VERSION,
+            "isGray": False,
+        }
+        added = await self._call("m.life.app.home.page.card.add", "1.4", body, home_id)
+        if isinstance(added, dict) and added.get("processSuccess") is False:
+            raise CloudError("refused", "Tuya did not accept it")
 
     async def pairing_token(
         self, home_id: str | None, uuid: str | None, secure: bool = True, by_mac: bool = False

@@ -25,7 +25,7 @@ from homeassistant.helpers.storage import Store
 from . import const as c
 from .adapters import async_connect
 from .ble import SetupError, async_send_wifi
-from .cloud import SCENE, CloudError, Device, Room, SignedOutError, TuyaCloud
+from .cloud import CARD_STYLE, SCENE, CloudError, Device, Room, SignedOutError, TuyaCloud
 from .protocol import (
     MANUFACTURER_ID,
     SERVICE_A201,
@@ -56,6 +56,7 @@ RETRY_AFTER = (10, 30, 300, 900, 3600)
 # Pairing mode lasts 3 minutes on most devices, so a later one was started by hand.
 NEW_START = 240
 REPAIR_TRIES = 8
+MARK_TRIES = 3
 # Home Assistant mostly listens without asking devices for the rest of their advert.
 SCAN_TIME = 10
 SCAN_EVERY = 30  # while a device is missing
@@ -122,6 +123,7 @@ class RepairManager:
         self._adverts: dict[str, tuple[dict[str, bytes], bytes]] = {}  # the last whole one of each address
         self._scanned: dict[str, float] = {}
         self._scan_at = 0.0
+        self._mark_tries: dict[str, int] = {}
         self._sighted: dict[str, str] = {}  # what each Tuya device nearby last said it was doing
         self._repair_at = 0.0
         self._timer: Callable[[], None] | None = None
@@ -614,6 +616,9 @@ class RepairManager:
             found.append("A new Tuya device was found over Bluetooth.")
         if not removed:
             found.insert(0, "No devices are removed.")
+        for routine in state["routines"]:
+            if any(d["back"] for d in routine["devices"]):
+                found.append(f"Routine “{routine['name']}” needs repair.")
         return " ".join(found)
 
     async def _compare(self, refused: dict[str, str]) -> None:
@@ -638,6 +643,16 @@ class RepairManager:
                 room = self._room_with({record["id"]})
                 if room or record["id"] in self.current:
                     record["room_id"] = room and room.id
+        try:
+            favorites = await self.cloud.favorites()
+        except SignedOutError:
+            raise
+        except CloudError:
+            pass
+        else:
+            for record in self.devices.values():
+                if record["id"] in self.current:
+                    record["favorite"] = favorites.get(record["id"])
         for uuid, record in self.devices.items():
             if uuid not in present and not record["removed"]:
                 record["removed"] = True
@@ -671,21 +686,38 @@ class RepairManager:
             "name": device.name,
             "product_id": device.product_id,
             "home_id": device.home_id,
-            "room_id": old.get("room_id") if old.get("home_id") == device.home_id else None,
             "sub": device.sub,
             "removed": False,
         }
+        if old.get("home_id") == device.home_id:
+            # Missing means not known. None means none.
+            self.devices[device.uuid] |= {k: old[k] for k in ("room_id", "favorite") if k in old}
 
     async def _fix_old_ids(self) -> None:
-        """Repair scenes that still name an ID a device had earlier."""
+        """Repair scenes that still name an ID a device had earlier, or show a device that is back as removed."""
         in_use = {i for rule in self.rules for i in device_codes(rule)} - self.current.keys()
         busy = {job["old_id"] for job in self.saved["jobs"]}
+        marked = self._still_marked()
+        self._mark_tries = {i: self._mark_tries.get(i, 0) for i in marked}
+        for device_id in marked.keys() - busy:
+            if self._mark_tries[device_id] < MARK_TRIES:
+                self._mark_tries[device_id] += 1
+                self._add_job(self.current[device_id].name, device_id, device_id, marked[device_id])
         for record in self.devices.values():
             for old_id in in_use.intersection(record["old_ids"]) - busy:
                 if not record["removed"]:
                     self._add_job(record["name"], old_id, record["id"], self._rules_with(old_id))
         if self.saved["jobs"]:
             await self._run_jobs()
+
+    def _still_marked(self) -> dict[str, list[dict[str, Any]]]:
+        """Devices on the account that scenes show as removed, with those scenes."""
+        found: dict[str, list[dict[str, Any]]] = {}
+        for rule in self.rules:
+            for device_id, removed in marked_removed(rule).items():
+                if removed and device_id in self.current:
+                    found.setdefault(device_id, []).append(rule)
+        return found
 
     def _rules_with(self, device_id: str) -> list[dict[str, Any]]:
         return [rule for rule in self.rules if device_id in ids_in(rule)]
@@ -805,20 +837,33 @@ class RepairManager:
         await self._returned(joined, ours=True, replaces=device.replaces)
 
     async def _restore(self, joined: Device, device: Waiting) -> Device:
-        """Give a device the name and room it had. Tuya forgets both when it is removed."""
+        """Give a device back its name, room and place among the favorites. Tuya forgets them."""
+        record = self.devices.get(joined.uuid, {})
         if (device.known or device.replaces) and device.name not in (joined.name, UNKNOWN):
             try:
                 await self.cloud.rename(joined.id, device.name)
                 joined = replace(joined, name=device.name)
             except CloudError as err:
-                _LOGGER.warning("The device's name could not be restored: %s", err)
-        if (room := self._old_room(joined, device.replaces)) is None:
-            _LOGGER.info("The room the device was in is not known")
-        elif joined.id not in room.devices:
+                self._log(f"{device.name} could not be renamed: {err}.", ok=False)
+        room = self._old_room(joined, device.replaces)
+        if room and joined.id not in room.devices:
             try:
                 await self.cloud.put_in_room(joined.id, room.id)
             except CloudError as err:
-                _LOGGER.warning("The device's room could not be restored: %s", err)
+                self._log(f"{device.name} could not be put in {room.name}: {err}.", ok=False)
+        elif (
+            not room
+            and "room_id" not in record
+            and device.name != UNKNOWN
+            and (device.replaces or device.known)
+        ):
+            self._log(f"{device.name} has no room, because its earlier one is not known.")
+        if (style := record.get("favorite", CARD_STYLE)) and joined.home_id:
+            try:
+                if joined.id not in await self.cloud.favorites():
+                    await self.cloud.add_favorite(joined.id, joined.home_id, style)
+            except CloudError as err:
+                self._log(f"{device.name} could not be added to the favorites: {err}.", ok=False)
         return joined
 
     def _room_with(self, device_ids: set[str]) -> Room | None:
@@ -827,25 +872,23 @@ class RepairManager:
     def _old_room(self, joined: Device, replaces: str | None) -> Room | None:
         """The room a device was in: the last one seen, where Tuya still lists it, or its area here."""
         record = self.devices.get(joined.uuid)
+        if record and "room_id" in record:
+            return next((r for r in self.rooms if r.id == record["room_id"]), None)
         old_ids = {record["id"], *record["old_ids"]} if record else {replaces} if replaces else set()
-        last = record and record.get("room_id")
-        room = next((r for r in self.rooms if r.id == last), None) or self._room_with(old_ids)
+        room = self._room_with(old_ids)
         if room is None and (area := self._old_area(old_ids)):
-            named = [
-                r
-                for r in self.rooms
-                if r.home_id == joined.home_id and r.name.strip().casefold() == area.strip().casefold()
-            ]
-            room = named[0] if len(named) == 1 else None
+            named = [r for r in self.rooms if r.name.strip().casefold() == area.strip().casefold()]
+            room = next((r for r in named if r.home_id == joined.home_id), None)
         return room if room and room.home_id == joined.home_id else None
 
     def _old_area(self, device_ids: set[str]) -> str | None:
-        """The Home Assistant area of a device, which is remembered after the device is deleted."""
+        """The Home Assistant area of a device."""
         registry, names = dr.async_get(self.hass), {(c.TUYA_DOMAIN, i) for i in device_ids}
-        for device in (*registry.devices.values(), *registry.deleted_devices.values()):
-            if device.identifiers & names and device.area_id:
-                area = ar.async_get(self.hass).async_get_area(device.area_id)
-                return area.name if area else None
+        for entry in self.hass.config_entries.async_entries(c.TUYA_DOMAIN):
+            for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
+                if device.identifiers & names and device.area_id:
+                    area = ar.async_get(self.hass).async_get_area(device.area_id)
+                    return area.name if area else None
         return None
 
     def _likely_home(self) -> str | None:
@@ -872,6 +915,8 @@ class RepairManager:
             fits = [old_id for old_id, codes in missing.items() if codes <= set(device.codes)]
             if replaces in missing:
                 fits = [replaces]
+            if self._rules_with(device.id):  # Tuya gave it the ID it had
+                fits = [device.id]
             if len(fits) == 1:
                 self._add_job(device.name, fits[0], device.id, self._rules_with(fits[0]))
         await self._run_jobs()
@@ -954,9 +999,6 @@ class RepairManager:
 
     def _old_name(self, device_id: str) -> str | None:
         """What Home Assistant called a device it has since deleted. It remembers for 30 days."""
-        for device in dr.async_get(self.hass).deleted_devices.values():
-            if (c.TUYA_DOMAIN, device_id) in device.identifiers and device.name_by_user:
-                return device.name_by_user
         slugs = [
             entity.entity_id.split(".", 1)[1]
             for entity in er.async_get(self.hass).deleted_entities.values()
@@ -996,7 +1038,7 @@ class RepairManager:
                     "sub": record["sub"],
                 }
             )
-        missing = self._missing()
+        missing, marked = self._missing(), self._still_marked()
         waiting = {i: k for k in self.waiting.keys() & self.devices.keys() for i in self._ids(k)}
         now = time.monotonic()
         starts = {w.key: self._starts_in(w, now) for w in self.waiting.values()}
@@ -1055,7 +1097,10 @@ class RepairManager:
                         {
                             "id": device_id,
                             "name": states.get(device_id, ("Shared device", ""))[0],
-                            "state": states.get(device_id, ("", "shared"))[1],
+                            "state": "removed"
+                            if rule in marked.get(device_id, [])
+                            else states.get(device_id, ("", "shared"))[1],
+                            "back": rule in marked.get(device_id, []),
                             "waiting": waiting.get(device_id),
                             "starts_in": starts.get(waiting.get(device_id, "")),
                             "fits": [

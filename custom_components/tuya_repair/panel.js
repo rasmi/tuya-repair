@@ -313,6 +313,11 @@ class TuyaRepairPanel extends HTMLElement {
         el("span", { className: "note" }, `${device.name} was removed and found over Bluetooth. `, this._until(account, device)),
         this._button(id, "Re-add and repair", account, "readd", { key: device.waiting }, `${device.name} is back.`));
     }
+    if (device.back) {
+      return el("div", { className: "fix" },
+        el("span", { className: "note", textContent: `${device.name} is back, but this routine still shows it as removed.` }),
+        this._button(id, "Repair", account, "replace", { old_id: device.id, new_id: device.id }, "Repaired."));
+    }
     const near = account.nearby.filter((other) => other.maybe === device.name);
     const fits = [...(near.length === 1 ? [{ id: "", key: near[0].key, name: "New Tuya device nearby" }] : []), ...device.fits]
       .map((fit) => ({ ...fit, value: fit.key ? `add ${fit.key}` : fit.id }));

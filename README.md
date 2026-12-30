@@ -24,7 +24,7 @@ Smart Life routines that use them.
 Open **Tuya Repair** in the sidebar, sign in to Smart Life and enter your WiFi details.
 
 - **Devices** shows whether each device is online, offline or removed. Removed devices are added back
-  automatically, with the name and room they had. **Re-add** does it now.
+  automatically, with the name, room and place in favorites they had. **Re-add** does it now.
 - **Routines** shows which routines need repair. They are repaired when their device is back. To use a
   different device instead, choose it and select **Repair**.
 - **Log** lists re-added devices and repaired routines.
