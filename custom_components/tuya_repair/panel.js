@@ -381,7 +381,7 @@ class TuyaRepairPanel extends HTMLElement {
       account.checked ? "No routines." : "Loading…");
     if (account.routines.length) {
       routines.append(this._row("Test routine repair",
-        "Creates, changes and deletes a scene without running it.",
+        "Checks that routines can be repaired, using a temporary scene. Your devices and routines are not affected.",
         this._button("test", "Test", account, "test", {}, "")));
     }
     const log = this._section("Log", account.log.map((e) => this._event(e)), "Nothing yet.");
