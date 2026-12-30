@@ -90,6 +90,8 @@ class TuyaServers:
         self.refuse = set()  # parts of request names
         self.home_token = True  # whether tokens can be tied to a home
         self.homeless, self.no_home, self.refused = set(), {}, None
+        self.names = dict(NAMES)
+        self.rooms = {OLD: 501, LAMP: 502}
         self.blips = 0
         self.fail_scene_writes = 0
         self.saved = []  # routines as they were sent
@@ -111,6 +113,7 @@ class TuyaServers:
     def remove(self, device_id=OLD):
         """Scenes stay and name the old device, marked or not, on or off, or lose its parts."""
         del self.devices[device_id]
+        self.rooms.pop(device_id, None)
         for rule in self.scenes.values():
             if device_id not in [i["entityId"] for i in rule["conditions"] + rule["actions"]]:
                 continue
@@ -178,14 +181,14 @@ class TuyaServers:
         if action == "m.life.home.space.list":
             return [{"gid": 77, "name": "Home"}]
         without_home = ("thing.m.device.list.token", "thing.m.device.security.config", "m.scene.rule.save", "thing.m.device.user.group.bind",
-                        "thing.m.linkage.rule.enable", "thing.m.linkage.rule.disable")
+                        "thing.m.room.list", "thing.m.device.name.update", "thing.m.device.relation.save", "thing.m.linkage.rule.enable", "thing.m.linkage.rule.disable")
         assert gid == (None if action in without_home else "77"), action
         if action == "m.life.my.group.device.list":
             if self.blips:
                 self.blips -= 1
                 raise Refusal("BUSY")
             return [
-                {"devId": i, "uuid": self.uuid(i), "name": NAMES.get(i, "Feeder"), "productId": "lamp" if i == LAMP else PID,
+                {"devId": i, "uuid": self.uuid(i), "name": self.names.get(i, "Feeder"), "productId": "lamp" if i == LAMP else PID,
                  "activeTime": t, "isOnline": i not in self.offline, "dataPointInfo": {"dps": {DPS.get(i, "3"): 1}}}
                 for i, t in self.devices.items()
             ]
@@ -208,6 +211,18 @@ class TuyaServers:
         if action == "thing.m.device.user.group.bind":
             assert body["groupId"] == 77
             self.devices[body["devId"]] = self.no_home.pop(body["devId"])
+            return True
+        if action == "thing.m.room.list":
+            assert (version, body) == ("3.0", {"gid": 77})
+            return [{"id": room, "name": f"Room {room}", "ids": [{"id": "9", "type": 5}, *(
+                {"id": i, "type": 6} for i, at in self.rooms.items() if at == room)]} for room in (501, 502, 503)]
+        if action == "thing.m.device.name.update":
+            assert version == "1.0" and body["devId"] in self.devices
+            self.names[body["devId"]] = body["name"]
+            return True
+        if action == "thing.m.device.relation.save":
+            assert (version, body["bizType"], body["parentType"]) == ("1.0", 6, 4) and body["bizId"] in self.devices
+            self.rooms[body["bizId"]] = body["parentId"]
             return True
         if action.endswith("device.auth.key.get"):
             assert body["mac"] == ""
@@ -924,6 +939,20 @@ async def test_device_added_without_a_home_is_put_in_one(world, caplog):
     await reset_and_wait(w)
     assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"] and not w.servers.no_home
     assert "Tuya's answer about the device: 1 added, 0 refused" in caplog.text and NEW not in caplog.text
+
+
+@pytest.mark.parametrize("refuse", [None, "name.update", "relation.save", "room.list"])
+async def test_name_and_room_come_back(world, refuse):
+    w = world
+    w.servers.names |= {OLD: "Poe feeder", NEW: "F13-W"}
+    w.servers.refuse = {refuse} if refuse else set()
+    await add_entry(w)
+    await remove(w)
+    await reset_and_wait(w)
+    await tick(w, 3)
+    assert w.servers.names[NEW] == ("F13-W" if refuse == "name.update" else "Poe feeder")
+    assert w.servers.rooms.get(NEW) == (None if refuse in ("relation.save", "room.list") else 501)
+    assert w.servers.rooms[LAMP] == 502 and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
 
 
 async def test_token_is_tied_to_the_home(world):

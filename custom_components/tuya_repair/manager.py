@@ -50,6 +50,7 @@ STALE = 90
 CLOSE_BY = -65  # dBm, about the same room
 TOO_FAR = -90  # dBm, too weak to set a device up
 REPAIR_AFTER = (300, 900, 3600)
+UNKNOWN = "Unknown device"
 RETRY_AFTER = (10, 30, 300, 900, 3600)
 # Pairing mode lasts 3 minutes on most devices, so a later one was started by hand.
 NEW_START = 240
@@ -499,7 +500,7 @@ class RepairManager:
     def _name(self, device_id: str) -> str:
         """What a removed device was called."""
         names = (details(rule).get(device_id, ("", ""))[0] for rule in self.rules)
-        return next(filter(None, names), None) or self._old_name(device_id) or "Unknown device"
+        return next(filter(None, names), None) or self._old_name(device_id) or UNKNOWN
 
     # The regular checks
 
@@ -623,6 +624,16 @@ class RepairManager:
                 returned.append(device)
             else:
                 self._remember(device)
+        try:
+            rooms = await self.cloud.rooms()
+        except SignedOutError:
+            raise
+        except CloudError:
+            pass  # the rooms from last time still count
+        else:
+            for record in self.devices.values():
+                if record["id"] in self.current:
+                    record["room_id"] = rooms.get(record["id"])
         for uuid, record in self.devices.items():
             if uuid not in present and not record["removed"]:
                 record["removed"] = True
@@ -656,6 +667,7 @@ class RepairManager:
             "name": device.name,
             "product_id": device.product_id,
             "home_id": device.home_id,
+            "room_id": old.get("room_id") if old.get("home_id") == device.home_id else None,
             "sub": device.sub,
             "removed": False,
         }
@@ -784,8 +796,25 @@ class RepairManager:
         _LOGGER.info("Steps taken to add %s: %s", device.name, "; ".join(steps))
         if device.key in self.saved["allowed"]:
             self.saved["allowed"].remove(device.key)
+        joined = await self._restore(joined, device)
         self.current[joined.id] = joined
         await self._returned(joined, ours=True, replaces=device.replaces)
+
+    async def _restore(self, joined: Device, device: Waiting) -> Device:
+        """Give a device the name and room it had. Tuya forgets both when it is removed."""
+        if (device.known or device.replaces) and device.name not in (joined.name, UNKNOWN):
+            try:
+                await self.cloud.rename(joined.id, device.name)
+                joined = replace(joined, name=device.name)
+            except CloudError as err:
+                _LOGGER.warning("The device's name could not be restored: %s", err)
+        record = self.devices.get(joined.uuid, {})
+        if (room_id := record.get("room_id")) and record["home_id"] == joined.home_id:
+            try:
+                await self.cloud.put_in_room(joined.id, room_id)
+            except CloudError as err:
+                _LOGGER.warning("The device's room could not be restored: %s", err)
+        return joined
 
     def _likely_home(self) -> str | None:
         """The home whose scenes are missing a device."""

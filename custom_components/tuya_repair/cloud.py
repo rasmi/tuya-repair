@@ -58,6 +58,7 @@ CONDITION_FIELDS = (
     *("productId", "productPic", "iconUrl", "deleteDevIcon", "defaultIconUrl"),
 )
 SCENE, AUTOMATION = 1, 2  # ruleGenre
+IS_ROOM, IS_DEVICE = 4, 6  # how Tuya numbers them
 POLL_EVERY = 5
 # Why Tuya refuses a device that reached it.
 REFUSALS = {
@@ -301,6 +302,26 @@ class TuyaCloud:
             listed = await self._call("m.life.my.group.device.list", "2.2", {"gid": int(home_id)}, home_id)
             found += [_device(raw, home_id) for raw in _rows(listed) if raw.get("devId")]
         return found
+
+    async def rooms(self) -> dict[str, str]:
+        """The room each device is in, by device ID."""
+        found: dict[str, str] = {}
+        for home_id in await self.homes():
+            for room in _rows(await self._call("thing.m.room.list", "3.0", {"gid": int(home_id)})):
+                inside = [row for row in _rows(room.get("ids")) if row.get("type") == IS_DEVICE]
+                found |= {
+                    str(row["id"]): str(room["id"]) for row in inside if row.get("id") and room.get("id")
+                }
+        return found
+
+    async def rename(self, device_id: str, name: str) -> None:
+        """Give a device a name."""
+        await self._call("thing.m.device.name.update", "1.0", {"devId": device_id, "name": name})
+
+    async def put_in_room(self, device_id: str, room_id: str) -> None:
+        """Put a device in a room."""
+        body = {"bizId": device_id, "bizType": IS_DEVICE, "parentId": int(room_id), "parentType": IS_ROOM}
+        await self._call("thing.m.device.relation.save", "1.0", body)
 
     async def pairing_token(
         self, home_id: str | None, uuid: str | None, secure: bool = True, by_mac: bool = False
