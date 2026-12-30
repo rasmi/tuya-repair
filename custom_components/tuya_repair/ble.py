@@ -135,7 +135,12 @@ async def _attempt(connect: Connect, payload: bytes, token: PairingToken | None,
         if reply is None:
             raise _NoAnswer("the device did not answer the opening message")
         info = p.DeviceInfo.parse(reply.data)
-        _LOGGER.debug("Device information: %s", info)
+        _LOGGER.debug(
+            "Device protocol %s, paired: %s, needs certificate: %s",
+            info.protocol,
+            info.bound,
+            info.needs_certificate,
+        )
         if info.bound:
             raise SetupError("the device says it is already paired")
         link.session.set_session_random(info.session_random)

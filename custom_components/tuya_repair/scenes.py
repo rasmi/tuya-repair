@@ -11,7 +11,7 @@ import asyncio
 import json
 from typing import Any
 
-from .cloud import AUTOMATION, SCENE, CloudError, SignedOutError, TuyaCloud
+from .cloud import AUTOMATION, CloudError, SignedOutError, TuyaCloud
 
 VERIFY_DELAY = 3
 LISTS = ("conditions", "statusConditions", "actions")
@@ -160,42 +160,3 @@ def _wrong(rule: Rule, wanted: Rule) -> str | None:
     if wanted["ruleGenre"] == AUTOMATION and bool(rule.get("enabled")) != bool(wanted.get("enabled")):
         return "has the device again, but is switched " + ("on" if rule.get("enabled") else "off")
     return None
-
-
-async def async_test_scenes(cloud: TuyaCloud, rules: list[Rule], device_ids: set[str]) -> str:
-    """Check that Tuya accepts these changes, using a scene that never runs by itself."""
-    found = next(
-        (
-            (rule, action)
-            for rule in rules
-            for action in rule["actions"]
-            if action.get("entityId") in device_ids and action.get("actionExecutor") == "dpIssue"
-        ),
-        None,
-    )
-    if found is None:
-        return "No routine controls a device on your account, so there is nothing to test."
-    rule, action = found
-    draft = {
-        **{k: rule.get(k) for k in ("gid", "coverIcon", "displayColor", "matchType", "subMatchType")},
-        "name": "Tuya Repair test",
-        "ruleGenre": SCENE,
-        "enabled": True,
-        "stickyOnTop": False,
-        "scenarioRule": True,
-        "background": "",
-        "conditions": [],
-        "statusConditions": [],
-        "preConditions": [],
-        "actions": [{k: v for k, v in action.items() if k not in ("id", "ruleId")}],
-    }
-    rule_id = await cloud.save_scene(draft)
-    try:
-        changed = {**draft, "id": rule_id, "name": "Tuya Repair test 2"}
-        await cloud.save_scene(changed)
-        after = await cloud.scene(changed)
-    finally:
-        await cloud.delete_scene(rule["gid"], rule_id)
-    if _without(after, set()) != _without(changed, set()):
-        return "Test failed: the scene did not save correctly."
-    return "Test passed: routines can be repaired."

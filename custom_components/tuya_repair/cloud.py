@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid as uuid_lib
 from collections.abc import Callable
@@ -22,6 +23,8 @@ from tuya_mobile.client import _decrypt, _encrypt, canonical_string
 from tuya_mobile.password_client import _normalized_mobile, _rsa_encrypt_password
 from tuya_mobile.profiles import TuyaMobileApp, get_mobile_app_profile
 from tuya_mobile.signer import PurePythonTuyaSigner
+
+_LOGGER = logging.getLogger(__name__)
 
 TIMEOUT = aiohttp.ClientTimeout(total=20)
 SERVERS = {
@@ -104,6 +107,7 @@ class TuyaCloud:
     ) -> None:
         """Continue an earlier sign-in, if there is one."""
         self._hass, self.account, self._on_signed_out = hass, account, signed_out
+        self._refusals: dict[str, str] = {}
         self._profile = p = get_mobile_app_profile(TuyaMobileApp.SMART_LIFE)
         self._signer = PurePythonTuyaSigner(p.app_id, p.app_secret, p.cert_sha256_hex, p.app_key, p.package)
 
@@ -113,6 +117,22 @@ class TuyaCloud:
         return bool(self.account and self.account.get("sid"))
 
     async def _send(
+        self, account: dict[str, Any], action: str, version: str, payload: dict[str, Any], home_id: str | None
+    ) -> Any:
+        """Send one request and note in Home Assistant's log how it went."""
+        name = f"{action} {version}"
+        try:
+            result = await self._request(account, action, version, payload, home_id)
+        except CloudError as err:
+            repeated = self._refusals.get(name) == str(err)
+            self._refusals[name] = str(err)
+            _LOGGER.log(logging.DEBUG if repeated else logging.WARNING, "%s failed: %s", name, err)
+            raise
+        self._refusals.pop(name, None)
+        _LOGGER.debug("%s returned %s", name, _shape(result))
+        return result
+
+    async def _request(
         self, account: dict[str, Any], action: str, version: str, payload: dict[str, Any], home_id: str | None
     ) -> Any:
         """Send one request the way the app does. Returns its result."""
@@ -361,30 +381,31 @@ class TuyaCloud:
             raise CloudError("incomplete", "Tuya did not return the whole routine")
         return {**rule, "id": rule_id, "gid": home_id, "ruleGenre": genre({**item, **rule})}
 
-    async def save_scene(self, rule: dict[str, Any]) -> str:
-        """Create a routine, or replace the one with the same ID. Returns its ID."""
+    async def save_scene(self, rule: dict[str, Any]) -> None:
+        """Replace a routine."""
         if not rule.get("actions"):
             raise CloudError("incomplete", "the routine has no actions to save")
         body = {key: rule[key] for key in ROUTINE_FIELDS if rule.get(key) is not None}
-        result = await self._call(
+        await self._call(
             "m.scene.rule.save",
             "1.0",
             {"gid": rule["gid"], "ruleExpr": json.dumps(body, separators=(",", ":"), ensure_ascii=False)},
             rule["gid"],
         )
-        saved = result.get("ruleId") or result.get("id") if isinstance(result, dict) else None
-        if not (saved := saved or rule.get("id")):
-            raise CloudError("unreadable", "Tuya did not say whether it saved the routine")
-        return str(saved)
 
     async def set_scene_enabled(self, rule: dict[str, Any], enabled: bool) -> None:
         """Switch an automation on or off."""
         action = f"thing.m.linkage.rule.{'enable' if enabled else 'disable'}"
         await self._call(action, "1.0", {"ruleId": rule["id"]}, rule["gid"])
 
-    async def delete_scene(self, home_id: str, rule_id: str) -> None:
-        """Delete a routine."""
-        await self._call("thing.m.linkage.rule.remove", "1.0", {"gid": home_id, "ruleId": rule_id}, home_id)
+
+def _shape(value: Any) -> str:
+    """What an answer looks like, without its contents."""
+    if isinstance(value, dict):
+        return f"fields {sorted(value)}"
+    if isinstance(value, list):
+        return f"{len(value)} entries" + (f", {_shape(value[0])}" if value else "")
+    return type(value).__name__
 
 
 def genre(rule: dict[str, Any]) -> int:

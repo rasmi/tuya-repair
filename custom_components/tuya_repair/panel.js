@@ -243,10 +243,10 @@ class TuyaRepairPanel extends HTMLElement {
     this._message = null;
     this._render();
     try {
-      const result = await this._hass.connection.sendMessagePromise({
+      await this._hass.connection.sendMessagePromise({
         type: "tuya_repair/act", entry_id: account.entry_id, action, ...data,
       });
-      this._message = { text: result.text || done };
+      this._message = { text: done };
     } catch (err) {
       worked = false;
       this._message = { bad: true, text: err.message || String(err) };
@@ -379,11 +379,6 @@ class TuyaRepairPanel extends HTMLElement {
     ], account.checked ? "No devices." : "Loading…"));
     const routines = this._section("Routines", account.routines.map((r) => this._routine(account, r)),
       account.checked ? "No routines." : "Loading…");
-    if (account.routines.length) {
-      routines.append(this._row("Test routine repair",
-        "Checks that routines can be repaired, using a temporary scene. Your devices and routines are not affected.",
-        this._button("test", "Test", account, "test", {}, "")));
-    }
     const log = this._section("Log", account.log.map((e) => this._event(e)), "Nothing yet.");
     if (account.log.length) {
       const title = log.querySelector("h2");

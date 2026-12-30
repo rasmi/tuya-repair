@@ -72,7 +72,7 @@ def _subscribe(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> Non
         vol.Required("type"): f"{c.DOMAIN}/act",
         vol.Required("entry_id"): str,
         vol.Required("action"): vol.In(
-            ["refresh", "readd", "replace", "test", "sign_in", "sign_out", "settings", "clear_log"]
+            ["refresh", "readd", "replace", "sign_in", "sign_out", "settings", "clear_log"]
         ),
         vol.Optional("key"): str,
         vol.Optional("old_id"): str,
@@ -93,7 +93,6 @@ def _subscribe(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> Non
 @websocket_api.async_response
 async def _act(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> None:
     """Do what a button on the page says."""
-    text = None
     try:
         if (manager := _managers(hass).get(msg["entry_id"])) is None:
             raise HomeAssistantError("Tuya Repair is restarting. Try again in a minute.")
@@ -111,9 +110,7 @@ async def _act(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> Non
             await manager.async_clear_log()
         elif msg["action"] == "settings":
             await manager.async_change_settings(msg["settings"])
-        else:
-            text = await manager.async_test()
     except HomeAssistantError as err:
         connection.send_error(msg["id"], "failed", str(err))
     else:
-        connection.send_result(msg["id"], {"text": text})
+        connection.send_result(msg["id"])

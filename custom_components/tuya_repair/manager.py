@@ -12,8 +12,6 @@ from datetime import datetime, timedelta
 from functools import partial
 from typing import Any
 
-from bleak import BleakClient
-from bleak_retry_connector import establish_connection
 from homeassistant.components import bluetooth, persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -24,12 +22,12 @@ from homeassistant.helpers.event import async_call_later, async_track_time_inter
 from homeassistant.helpers.storage import Store
 
 from . import const as c
+from .adapters import async_connect
 from .ble import SetupError, async_send_wifi
 from .cloud import SCENE, CloudError, Device, SignedOutError, TuyaCloud
 from .protocol import SERVICE_A201, SERVICE_FD50, Advertisement, parse_advertisement
 from .scenes import (
     async_repair_scenes,
-    async_test_scenes,
     details,
     device_codes,
     ids_in,
@@ -140,6 +138,7 @@ class RepairManager:
 
     @callback
     def _log(self, text: str, ok: bool = True) -> None:
+        _LOGGER.log(logging.INFO if ok else logging.WARNING, "%s", text)
         self.saved["log"] = [{"time": time.time(), "text": text, "ok": ok}, *self.saved["log"]][:LOG_LENGTH]
         self._changed()
 
@@ -582,8 +581,14 @@ class RepairManager:
         home_id = device.home_id or self._likely_home() or next(iter(await self.cloud.homes()), None)
         token = await self.cloud.pairing_token(home_id, device.uuid, device.info.address)
         self.refused.pop("token", None)
+        _LOGGER.info(
+            "Pairing %s: model %s, encryption key %s",
+            device.name,
+            device.product_id,
+            "available" if token.auth_key and token.auth_random else "not available",
+        )
         method = await async_send_wifi(
-            partial(self._connect, device),
+            partial(async_connect, self.hass, device.info.address, device.name),
             token,
             self.settings[c.CONF_SSID],
             self.settings[c.CONF_WIFI_PASSWORD],
@@ -601,14 +606,6 @@ class RepairManager:
         """The home whose scenes are missing a device."""
         missing = self._missing().keys()
         return next((r["gid"] for r in self.rules if device_codes(r).keys() & missing), None)
-
-    async def _connect(self, device: Waiting, on_disconnect: Callable[[BleakClient], None]) -> BleakClient:
-        ble_device = bluetooth.async_ble_device_from_address(self.hass, device.info.address, connectable=True)
-        if ble_device is None:
-            raise SetupError("it went out of Bluetooth range")
-        return await establish_connection(
-            BleakClient, ble_device, device.name, disconnected_callback=on_disconnect, max_attempts=3
-        )
 
     async def _returned(self, device: Device, ours: bool, replaces: str | None = None) -> None:
         """Use a device under its new ID from now on, and repair its scenes."""
@@ -706,18 +703,6 @@ class RepairManager:
         await self._store.async_save(self.saved)
         self._set("watching")
         return all_problems
-
-    async def async_test(self) -> str:
-        """Check on the owner's request that scenes can be repaired."""
-        try:
-            text = await async_test_scenes(self.cloud, await self.cloud.scenes(), set(self.current))
-        except CloudError as err:
-            text = f"Test failed: {err}. If Smart Life shows a scene called “Tuya Repair test”, delete it."
-            self._log(text, ok=False)
-        else:
-            self._log(text)
-        await self._store.async_save(self.saved)
-        return text
 
     # What the page shows
 

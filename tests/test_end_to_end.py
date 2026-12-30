@@ -19,12 +19,13 @@ import pytest
 from bleak.exc import BleakError
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from homeassistant.components.bluetooth import BaseHaRemoteScanner
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from tuya_mobile import PurePythonTuyaSigner, TuyaMobileApp, get_mobile_app_profile
 from tuya_mobile.client import canonical_string
 from tuya_sharing import CustomerDevice
 
-from custom_components.tuya_repair import ble, cloud
+from custom_components.tuya_repair import adapters, ble, cloud
 from custom_components.tuya_repair import const as c
 from custom_components.tuya_repair import manager as m
 from custom_components.tuya_repair import protocol as p
@@ -92,7 +93,6 @@ class TuyaServers:
         self.return_id = NEW
         self.tokens, self.used = [], {}
         self.asked, self.urls = [], set()
-        self.created = []
         self.scenes = {
             r["id"]: r for r in (scene("s1", "Breakfast", OLD), scene("s2", "Lights", LAMP), scene("s3", "Dinner", OLD, LAMP))
         }
@@ -201,11 +201,8 @@ class TuyaServers:
             return copy(self.scenes[body["ruleId"]])
         if action == "m.scene.rule.save":
             return self.save(json.loads(body["ruleExpr"]))
-        if action in ("thing.m.linkage.rule.enable", "thing.m.linkage.rule.disable"):
-            self.scenes[body["ruleId"]]["enabled"] = action.endswith("enable")
-            return True
-        assert action == "thing.m.linkage.rule.remove", action
-        del self.scenes[body["ruleId"]]
+        assert action in ("thing.m.linkage.rule.enable", "thing.m.linkage.rule.disable"), action
+        self.scenes[body["ruleId"]]["enabled"] = action.endswith("enable")
         return True
 
     def save(self, rule):
@@ -217,10 +214,7 @@ class TuyaServers:
             assert item["entityId"] in {*self.devices, "timer"}, item
             assert not item.get("devDelMark"), item
             item.setdefault("id", "fresh")
-        if "id" not in rule:
-            rule["id"] = f"new{len(self.created) + 1}"
-            self.created.append(rule["id"])
-        self.scenes[rule["id"]] = {**self.scenes.get(rule["id"], {}), **rule}
+        self.scenes[rule["id"]] = {**self.scenes[rule["id"]], **rule}
         if self.save_switches_off:
             self.scenes[rule["id"]]["enabled"] = False
         return {"ruleId": rule["id"], "name": rule["name"], "ruleGenre": rule["ruleGenre"]}
@@ -231,11 +225,19 @@ class TuyaServers:
                       if r["enabled"] and device_id in [a["entityId"] for a in r["actions"]])
 
 
+def adapter(name, rssi, proxy=False):
+    scanner = MagicMock(spec=BaseHaRemoteScanner) if proxy else MagicMock()
+    scanner.name = name
+    return SimpleNamespace(scanner=scanner, ble_device=name, advertisement=SimpleNamespace(rssi=rssi))
+
+
 class Radio:
     """Joins the Bluetooth client to Tuya's device code."""
 
     def __init__(self, servers):
         self.servers, self.fw, self.connections = servers, None, 0
+        self.paths = [adapter("hci0", -60)]
+        self.broken, self.tried = set(), []
 
     def adverts(self, *_a, **_k):
         if not self.fw:
@@ -243,7 +245,10 @@ class Radio:
         service, maker = self.fw.advert()
         return [SimpleNamespace(address="AA:BB", service_data=service, manufacturer_data=maker, rssi=-50, time=time.monotonic())]
 
-    async def connect(self, _cls, _device, _name, disconnected_callback, **_k):
+    async def connect(self, _cls, device, _name, disconnected_callback, **_k):
+        self.tried.append(device)
+        if device in self.broken:
+            raise BleakError("Timeout waiting for connect response")
         self.connections += 1
         fw, servers, radio = self.fw, self.servers, self
         fw.connect()
@@ -310,8 +315,9 @@ async def world(hass, hass_ws_client):
         patch(where, side_effect=make_manager),
         patch.object(m.bluetooth, "async_register_callback", return_value=lambda: None),
         patch.object(m.bluetooth, "async_discovered_service_info", radio.adverts),
-        patch.object(m.bluetooth, "async_ble_device_from_address", return_value=object()),
-        patch.object(m, "establish_connection", radio.connect),
+        patch.object(m.bluetooth, "async_scanner_devices_by_address", lambda *_a, **_k: list(radio.paths)),
+        patch.object(m.bluetooth, "async_current_scanners", lambda _h: [x.scanner for x in radio.paths]),
+        patch.object(adapters, "establish_connection", radio.connect),
         patch.object(ble, "REPLY_TIMEOUT", 0.2),
         patch.object(ble, "HOLD_TIME", 0.2),
         patch.object(cloud, "async_get_clientsession", return_value=servers),
@@ -644,15 +650,6 @@ async def test_restart_in_the_middle_of_a_repair(world):
     assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
 
 
-async def test_routine_test_leaves_nothing_behind(world):
-    w = world
-    before = copy(w.servers.scenes)
-    await add_entry(w)
-    result = await act(w, "test")
-    assert result["result"]["text"] == "Test passed: routines can be repaired."
-    assert w.servers.scenes == before and w.servers.created == ["new1"]
-
-
 async def test_excluded_device_is_left_alone_until_asked(world):
     w = world
     await add_entry(w, excluded=[UUID])
@@ -805,6 +802,65 @@ async def test_countdown_and_start_on_time(world):
         await asyncio.sleep(0.5)
         await w.hass.async_block_till_done(wait_background_tasks=True)
     assert w.radio.connections == 1 and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+
+
+async def test_own_bluetooth_is_used_before_a_stronger_proxy(world):
+    w = world
+    w.radio.paths = [adapter("Kitchen proxy", -40, proxy=True), adapter("hci0", -70)]
+    await add_entry(w)
+    await remove(w)
+    await reset_and_wait(w)
+    assert w.radio.tried == ["hci0"] and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+
+
+async def test_proxy_is_used_when_own_bluetooth_fails(world):
+    w = world
+    w.radio.paths = [adapter("Kitchen proxy", -40, proxy=True), adapter("hci0", -70)]
+    w.radio.broken = {"hci0"}
+    await add_entry(w)
+    await remove(w)
+    await reset_and_wait(w)
+    assert w.radio.tried == ["hci0", "Kitchen proxy"] and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+
+
+async def test_failed_connection_names_the_adapters(world, caplog):
+    w = world
+    w.radio.paths = [adapter("Kitchen proxy", -40, proxy=True)]
+    w.radio.broken = {"Kitchen proxy"}
+    await add_entry(w)
+    await remove(w)
+    await reset_and_wait(w)
+    assert any("could not connect over Bluetooth using Kitchen proxy" in e for e in log(w))
+    assert "in range of: Kitchen proxy (-40 dBm)" in caplog.text
+
+
+async def test_client_only_uses_the_chosen_adapter():
+    """Runs against Home Assistant's real Bluetooth client."""
+    path = adapter("hci0", -70)
+    with patch("habluetooth.wrappers.get_manager"):
+        client = adapters._client_through(path)("AA:BB", _is_retry_client=True)
+    with patch.object(client, "_async_get_backend_for_ble_device", return_value="backend") as get:
+        assert client._async_get_best_available_backend_and_device("manager") == "backend"
+        get.assert_called_once_with("manager", path.scanner, path.ble_device)
+        get.return_value = None
+        with pytest.raises(BleakError):
+            client._async_get_best_available_backend_and_device("manager")
+
+
+async def test_home_assistant_log_helps_without_secrets(world, caplog):
+    w = world
+    caplog.set_level("DEBUG", logger="custom_components.tuya_repair")
+    w.servers.old_versions = True
+    await add_entry(w)
+    await remove(w)
+    await reset_and_wait(w)
+    ours = [r for r in caplog.records if r.name.startswith("custom_components.tuya_repair")]
+    text = "\n".join(r.getMessage() for r in ours)
+    assert "m.scene.rule.detail 3.0 failed: nope (code API_OR_API_VERSION_WRONG)" in text
+    assert "m.scene.rule.save 1.0 returned" in text and "Pairing Feeder: model" in text
+    assert len([r for r in ours if r.levelname == "WARNING" and "rule.detail 3.0" in r.getMessage()]) == 1
+    secrets = ("hunter", "pass word", "me@example.com", "ecode1", w.servers.sid, "s3cr", "tok0", UUID, "login1")
+    assert not [x for x in secrets if x in text]
 
 
 async def test_log_can_be_cleared(world):
