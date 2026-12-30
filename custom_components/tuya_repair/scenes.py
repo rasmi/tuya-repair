@@ -1,7 +1,8 @@
 """Keeps Smart Life scenes and automations pointing at devices that exist.
 
 A scene that uses a removed device keeps naming the device's old ID. A repair
-replaces it with the ID the device has now. If Tuya dropped the device's parts
+replaces it with the ID the device has now, in the same place, and saves the
+scene once. If Tuya dropped the device's parts
 from the scene, they come from the copy saved while the device was working.
 """
 
@@ -15,8 +16,12 @@ from .cloud import AUTOMATION, CloudError, SignedOutError, TuyaCloud
 
 VERIFY_DELAY = 3
 LISTS = ("conditions", "statusConditions", "actions")
-DEVICE_CONDITIONS = (1, 7, 13, 30)  # entityType: status, motion, over time, structured
-DEVICE_ACTIONS = ("dpIssue", "toggle", "dpStep", "irIssue", "irIssueVii", "energyDpIssue")
+# The kinds of condition (entityType) and action that the Smart Life app ties to a device.
+DEVICE_CONDITIONS = (1, 7, 9, 11, 13, 28, 30, 41, 45, 46)
+DEVICE_ACTIONS = (
+    *("dpIssue", "toggle", "dpStep", "irIssue", "irIssueVii", "energyDpIssue"),
+    *("speakerBroadcast", "speakerCommand"),
+)
 type Rule = dict[str, Any]
 
 
@@ -68,13 +73,16 @@ def with_id(rule: Rule, old_id: str, new_id: str) -> Rule:
     for key in LISTS:
         if rule.get(key):
             copy[key] = [_moved(i, old_id, new_id) if i.get("entityId") == old_id else i for i in rule[key]]
+    if rule.get("deviceIds"):
+        copy["deviceIds"] = [new_id if i == old_id else i for i in rule["deviceIds"]]
     return copy
 
 
 def _moved(item: dict[str, Any], old_id: str, new_id: str) -> dict[str, Any]:
     part = json.loads(json.dumps(item).replace(old_id, new_id))
     if old_id != new_id or part.get("devDelMark"):
-        part.pop("id", None)
+        for key in ("id", "ruleId", "deleteDevIcon"):  # a newly added part has none of these
+            part.pop(key, None)
     if "devDelMark" in part:
         part["devDelMark"] = False
     return part
@@ -137,11 +145,11 @@ async def _repair(cloud: TuyaCloud, rule: Rule, old_id: str, new_id: str) -> str
             return "was edited and no longer uses the device, so it was not changed"
         wanted = with_id({**current, "enabled": rule.get("enabled")}, old_id, new_id)
     # Sent even if only its status is off, since saving it again may be what revives it.
-    await cloud.save_scene(wanted)
+    rule = {**rule, "id": await cloud.save_scene(wanted)}
     after = await cloud.scene(rule)
     if wanted["ruleGenre"] == AUTOMATION and bool(after.get("enabled")) != bool(wanted.get("enabled")):
         # Back to how it was while the device worked, so one that was off stays off.
-        await cloud.set_scene_enabled(wanted, bool(wanted.get("enabled")))
+        await cloud.set_scene_enabled(rule["id"], bool(wanted.get("enabled")))
         after = await cloud.scene(rule)
     if _wrong(after, wanted):
         await asyncio.sleep(VERIFY_DELAY)
@@ -150,7 +158,7 @@ async def _repair(cloud: TuyaCloud, rule: Rule, old_id: str, new_id: str) -> str
 
 
 def _wrong(rule: Rule, wanted: Rule) -> str | None:
-    ids, wanted_ids = ([i.get("entityId") for i in _parts(r)] for r in (rule, wanted))
+    ids, wanted_ids = ([i["entityId"] for i in _parts(r) if i.get("entityId")] for r in (rule, wanted))
     if ids != wanted_ids:
         return "did not save correctly. Check it in Smart Life"
     marks, wanted_marks = marked_removed(rule), marked_removed(wanted)

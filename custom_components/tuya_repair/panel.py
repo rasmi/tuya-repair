@@ -93,11 +93,12 @@ def _subscribe(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> Non
 @websocket_api.async_response
 async def _act(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> None:
     """Do what a button on the page says."""
+    message = None
     try:
         if (manager := _managers(hass).get(msg["entry_id"])) is None:
             raise HomeAssistantError("Tuya Repair is restarting. Try again in a minute.")
         if msg["action"] == "refresh":
-            await manager.async_refresh()
+            message = await manager.async_check_now()
         elif msg["action"] == "readd":
             await manager.async_readd(msg["key"], msg.get("old_id"))
         elif msg["action"] == "replace":
@@ -113,4 +114,4 @@ async def _act(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> Non
     except HomeAssistantError as err:
         connection.send_error(msg["id"], "failed", str(err))
     else:
-        connection.send_result(msg["id"])
+        connection.send_result(msg["id"], {"message": message})

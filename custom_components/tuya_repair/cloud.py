@@ -38,22 +38,24 @@ SERVERS = {
 REGIONS = {"ueaz": "UE", "weaz": "WE", "tuyaus": "AZ", "tuyaeu": "EU", "tuyacn": "AY", "tuyain": "IN"}
 SIGNED_OUT = ("USER_SESSION_INVALID", "USER_SESSION_LOSS", "USER_SESSION_EXPIRED", "SESSION_INVALID")
 # Fields that describe a routine. The rest of what Tuya returns is its own bookkeeping.
+# What the Smart Life app sends when it saves a routine. Saving replaces the whole routine.
 ROUTINE_FIELDS = (
-    "id",
-    "name",
-    "ruleGenre",
-    "enabled",
-    "matchType",
-    "subMatchType",
-    "conditions",
-    "statusConditions",
-    "preConditions",
-    "actions",
-    "coverIcon",
-    "displayColor",
-    "background",
-    "stickyOnTop",
-    "scenarioRule",
+    *("id", "name", "ownerId", "ruleGenre", "enabled", "matchType", "subMatchType"),
+    *("preConditions", "conditions", "statusConditions", "actions"),
+    *("coverIcon", "displayColor", "arrowIconUrl", "stickyOnTop", "roomIds", "categorys", "commonField"),
+    *("boundForPanel", "boundForWiFiPanel", "panelType", "linkageType", "localLinkage", "newLocalScene"),
+    *("gwId", "deviceIds", "hasTimer", "disableTime", "ruleSource", "validateDevice", "fullData"),
+)
+ACTION_FIELDS = (
+    *("id", "ruleId", "entityId", "actionExecutor", "executorProperty", "extraProperty", "relationGroup"),
+    *("entityName", "devDelMark", "devOnline", "actionDisplay", "actionDisplayNew", "i18nTime"),
+    *("productId", "productPic", "pid", "uiid", "uiInfo", "androidUiInfo"),
+    *("devIcon", "deleteDevIcon", "defaultIconUrl"),
+)
+CONDITION_FIELDS = (
+    *("id", "ruleId", "entityId", "entityType", "entitySubIds", "expr", "extraInfo", "condType", "duration"),
+    *("entityName", "entityNameV2", "devDelMark", "exprDisplay"),
+    *("productId", "productPic", "iconUrl", "deleteDevIcon", "defaultIconUrl"),
 )
 SCENE, AUTOMATION = 1, 2  # ruleGenre
 
@@ -409,22 +411,33 @@ class TuyaCloud:
             raise CloudError("incomplete", "Tuya did not return the whole routine")
         return {**rule, "id": rule_id, "gid": home_id, "ruleGenre": genre({**item, **rule})}
 
-    async def save_scene(self, rule: dict[str, Any]) -> None:
-        """Replace a routine."""
+    async def save_scene(self, rule: dict[str, Any]) -> str:
+        """Replace a routine. Returns its ID, which Tuya may change."""
         if not rule.get("actions"):
             raise CloudError("incomplete", "the routine has no actions to save")
-        body = {key: rule[key] for key in ROUTINE_FIELDS if rule.get(key) is not None}
-        await self._call(
-            "m.scene.rule.save",
-            "1.0",
-            {"gid": rule["gid"], "ruleExpr": json.dumps(body, separators=(",", ":"), ensure_ascii=False)},
-            rule["gid"],
+        body = _only(ROUTINE_FIELDS, rule)
+        body["actions"] = [_only(ACTION_FIELDS, part) for part in rule["actions"]]
+        for key in ("conditions", "statusConditions"):
+            if body.get(key):
+                body[key] = [_only(CONDITION_FIELDS, part) for part in body[key]]
+        if rule["ruleGenre"] == SCENE:
+            body.pop("conditions", None)
+            body["enabled"] = True
+        body |= {key: body.get(key) or 1 for key in ("matchType", "subMatchType")}
+        body["needCleanGidSid"] = False
+        saved = await self._call(
+            "m.scene.rule.save", "1.0", {"gid": int(rule["gid"]), "id": rule["id"], "ruleExpr": body}
         )
+        return str((saved.get("ruleId") if isinstance(saved, dict) else None) or rule["id"])
 
-    async def set_scene_enabled(self, rule: dict[str, Any], enabled: bool) -> None:
+    async def set_scene_enabled(self, rule_id: str, enabled: bool) -> None:
         """Switch an automation on or off."""
         action = f"thing.m.linkage.rule.{'enable' if enabled else 'disable'}"
-        await self._call(action, "1.0", {"ruleId": rule["id"]}, rule["gid"])
+        await self._call(action, "1.0", {"ruleId": rule_id})
+
+
+def _only(fields: tuple[str, ...], part: dict[str, Any]) -> dict[str, Any]:
+    return {key: part[key] for key in fields if part.get(key) is not None}
 
 
 def _shape(value: Any) -> str:

@@ -243,10 +243,10 @@ class TuyaRepairPanel extends HTMLElement {
     this._message = null;
     this._render();
     try {
-      await this._hass.connection.sendMessagePromise({
+      const result = await this._hass.connection.sendMessagePromise({
         type: "tuya_repair/act", entry_id: account.entry_id, action, ...data,
       });
-      this._message = { text: done };
+      this._message = { text: result?.message || done };
     } catch (err) {
       worked = false;
       this._message = { bad: true, text: err.message || String(err) };
@@ -290,10 +290,9 @@ class TuyaRepairPanel extends HTMLElement {
   _device(account, device) {
     let note = "";
     if (device.waiting) note = "In pairing mode.";
-    else if (!device.key) note = "Used by routines only.";
-    else if (device.sub) note = "Connects through a hub.";
-    else if (device.state === "removed") note = "Not in pairing mode.";
-    if (device.key && !device.automatic && !device.sub) note = `Excluded. ${note}`;
+    else if (device.sub && device.state === "removed") note = "Connects through a hub. Re-add it in Smart Life.";
+    else if (device.state === "removed") note = "Not in pairing mode. To re-add it, hold its setup button until the light blinks.";
+    if (device.key && !device.automatic && !device.sub) note = `Not re-added automatically. ${note}`;
     const show = device.key && !device.sub && (device.state === "removed" || device.waiting);
     return this._row(device.name, [note, note ? " " : "", this._until(account, device)], this._state(DEVICE[device.state]), show
       ? this._button(`readd-${device.key}`, "Re-add", account, "readd", { key: device.key }, `${device.name} is back.`)
@@ -320,7 +319,7 @@ class TuyaRepairPanel extends HTMLElement {
       .map((fit) => ({ ...fit, value: fit.key ? `add ${fit.key}` : fit.id }));
     if (!fits.length) {
       return el("div", { className: "fix note", textContent:
-        `${device.name} was removed. Repaired when it is back.` });
+        `${device.name} was removed. This routine will be repaired when it is re-added.` });
     }
     const chosen = this._choices[id] || (fits.length === 1 || fits[0].key ? fits[0].value : "");
     const select = el("select", { ariaLabel: `Replacement for ${device.name}` },
@@ -407,7 +406,7 @@ class TuyaRepairPanel extends HTMLElement {
       const settings = el("button", { type: "button", textContent: "Settings" });
       settings.dataset.id = "settings";
       settings.onclick = () => { this._settings = true; this._message = null; this._render(); };
-      header.append(this._button("refresh", "Check now", account, "refresh", {}, "Up to date."), settings);
+      header.append(this._button("refresh", "Check now", account, "refresh", {}, "Checked."), settings);
     }
     const main = el("main", {});
     if (this._message) {

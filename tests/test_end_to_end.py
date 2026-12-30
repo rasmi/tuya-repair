@@ -63,6 +63,8 @@ def essence(rules, new_id=OLD):
     """Scenes without the numbers Tuya gives their parts, and with one ID for the feeder."""
     rules = json.loads(json.dumps(rules).replace(new_id, OLD))
     for rule in rules.values():
+        for key in ("subMatchType", "needCleanGidSid"):  # always sent when saving
+            rule.pop(key, None)
         for item in rule["conditions"] + rule["actions"]:
             item.pop("id", None)
             item.pop("devDelMark", None)
@@ -88,6 +90,8 @@ class TuyaServers:
         self.refuse = set()  # parts of request names
         self.blips = 0
         self.fail_scene_writes = 0
+        self.saved = []  # routines as they were sent
+        self.new_rule_id = None
         self.save_switches_off = False
         self.break_scenes = "marked"
         self.devices = {OLD: 0, LAMP: 0}  # ID: when it joined
@@ -169,7 +173,9 @@ class TuyaServers:
         assert self.sid, action
         if action == "m.life.home.space.list":
             return [{"gid": 77, "name": "Home"}]
-        assert gid == "77" or action in ("thing.m.device.list.token", "thing.m.device.security.config"), action
+        without_home = ("thing.m.device.list.token", "thing.m.device.security.config", "m.scene.rule.save",
+                        "thing.m.linkage.rule.enable", "thing.m.linkage.rule.disable")
+        assert gid == (None if action in without_home else "77"), action
         if action == "m.life.my.group.device.list":
             if self.blips:
                 self.blips -= 1
@@ -209,7 +215,8 @@ class TuyaServers:
         if action == "thing.m.linkage.rule.detail.find":
             return copy(self.scenes[body["ruleId"]])
         if action == "m.scene.rule.save":
-            return self.save(json.loads(body["ruleExpr"]))
+            assert body.keys() == {"gid", "id", "ruleExpr"} and body["gid"] == 77 and body["id"] == body["ruleExpr"]["id"]
+            return self.save(body["ruleExpr"])
         assert action in ("thing.m.linkage.rule.enable", "thing.m.linkage.rule.disable"), action
         self.scenes[body["ruleId"]]["enabled"] = action.endswith("enable")
         return True
@@ -218,15 +225,19 @@ class TuyaServers:
         if self.fail_scene_writes:
             self.fail_scene_writes -= 1
             raise Refusal("BUSY")
-        assert rule["actions"]
-        for item in rule["conditions"] + rule["actions"]:
+        assert rule["actions"] and rule["matchType"] and rule["subMatchType"] and rule["needCleanGidSid"] is False
+        assert ("conditions" in rule) == (rule["ruleGenre"] == 2)
+        self.saved.append(copy(rule))
+        for item in rule.get("conditions", []) + rule["actions"]:
             assert item["entityId"] in {*self.devices, "timer"}, item
             assert not item.get("devDelMark"), item
             item.setdefault("id", "fresh")
         self.scenes[rule["id"]] = {**self.scenes[rule["id"]], **rule}
         if self.save_switches_off:
             self.scenes[rule["id"]]["enabled"] = False
-        return {"ruleId": rule["id"], "name": rule["name"], "ruleGenre": rule["ruleGenre"]}
+        if self.new_rule_id:
+            self.scenes[self.new_rule_id] = {**self.scenes.pop(rule["id"]), "id": self.new_rule_id}
+        return {"ruleId": self.new_rule_id or rule["id"], "name": rule["name"], "ruleGenre": rule["ruleGenre"]}
 
     def feeds(self, device_id):
         """Which enabled scenes use a device, by name."""
@@ -608,6 +619,32 @@ async def test_page_gets_updates_and_reasons(world):
     assert "not in pairing mode" in result["error"]["message"]
 
 
+async def test_check_now_says_what_it_found(world, caplog):
+    w = world
+    caplog.set_level("INFO", logger="custom_components.tuya_repair")
+
+    async def check():
+        answer = await act(w, "refresh")
+        return answer["result"]["message"] if answer["success"] else answer["error"]["message"]
+
+    await add_entry(w)
+    assert await check() == "No devices are removed."
+    await remove(w)
+    text = "Feeder was removed and is not in pairing mode nearby. Hold its setup button until the light blinks."
+    assert await check() == text
+    w.radio.paths[0].scanner.scanning = False
+    assert (await check()).endswith("Home Assistant's Bluetooth is not scanning.")
+    w.radio.fw = Firmware()
+    assert await check() == "Feeder was removed and is in pairing mode."
+    assert f"model {PID}, in pairing mode, header" in caplog.text and "hci0 (not scanning)" in caplog.text
+    assert UUID not in caplog.text and "AA:BB" not in caplog.text
+    w.radio.fw = None
+    await tick(w)
+    assert "Feeder is no longer seen in pairing mode" in caplog.text
+    w.servers.down = True
+    assert "Could not check everything. Listing devices" in await check()
+
+
 async def test_page_is_for_admins(world, hass_read_only_access_token):
     w = world
     await add_entry(w)
@@ -638,6 +675,35 @@ async def test_routine_stays_on_when_saving_switches_it_off(world):
     await remove(w)
     await reset_and_wait(w)
     assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+
+
+async def test_device_is_swapped_in_place_with_one_save(world):
+    w = world
+    rule = scene("s1", "Breakfast", LAMP, OLD, LAMP, OLD)
+    rule |= {"deviceIds": [LAMP, OLD], "roomIds": ["5"], "outOfWork": 2, "gmtModified": 1}
+    for n, part in enumerate(rule["actions"]):
+        part |= {"ruleId": "s1", "deleteDevIcon": "x", "orderNum": n, "status": 2, "extraProperty": {"n": n}}
+    w.servers.scenes = {"s1": rule}
+    await add_entry(w)
+    await remove(w)
+    await reset_and_wait(w)
+    (sent,) = w.servers.saved
+    assert [(i["entityId"], i["extraProperty"]["n"]) for i in sent["actions"]] == [(LAMP, 0), (NEW, 1), (LAMP, 2), (NEW, 3)]
+    assert sent["deviceIds"] == [LAMP, NEW] and sent["roomIds"] == ["5"]
+    assert not {"outOfWork", "gmtModified"} & sent.keys()
+    for part in sent["actions"]:
+        assert not {"orderNum", "status"} & part.keys()
+        assert ("id" in part) == ("ruleId" in part) == ("deleteDevIcon" in part) == (part["entityId"] == LAMP)
+
+
+async def test_routine_can_get_a_new_id_when_saved(world):
+    w = world
+    w.servers.scenes = {"s1": scene("s1", "Breakfast", OLD)}
+    w.servers.new_rule_id, w.servers.save_switches_off = "s9", True
+    await add_entry(w)
+    await remove(w)
+    await reset_and_wait(w)
+    assert w.servers.feeds(NEW) == ["Breakfast"] and not manager_of(w).saved["jobs"]
 
 
 async def test_incomplete_routine_is_never_saved(world):
@@ -721,6 +787,8 @@ async def test_unknown_device_is_ignored_unless_confirmed(world):
     w.radio.fw = Firmware(uuid="uuid0123456789abZZZZ")
     await tick(w, 3)
     assert w.radio.connections == 0 and log(w) == []
+    found = "No devices are removed. A Tuya device that is not on your account is in pairing mode nearby."
+    assert (await act(w, "refresh"))["result"]["message"] == found
 
 
 async def test_device_that_never_joins_is_reported_and_not_hammered(world):

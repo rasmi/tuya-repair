@@ -25,7 +25,13 @@ from . import const as c
 from .adapters import async_connect
 from .ble import SetupError, async_send_wifi
 from .cloud import SCENE, CloudError, Device, SignedOutError, TuyaCloud
-from .protocol import SERVICE_A201, SERVICE_FD50, Advertisement, parse_advertisement
+from .protocol import (
+    MANUFACTURER_ID,
+    SERVICE_A201,
+    SERVICE_FD50,
+    Advertisement,
+    parse_advertisement,
+)
 from .scenes import (
     async_repair_scenes,
     details,
@@ -106,6 +112,7 @@ class RepairManager:
         self._failed_at: dict[str, float] = {}
         self._asked: set[str] = set()
         self._unmatched: set[str] = set()
+        self._sighted: dict[str, str] = {}  # what each Tuya device nearby last said it was doing
         self._repair_at = 0.0
         self._timer: Callable[[], None] | None = None
         self._tuya_ids: frozenset[str] | None = None
@@ -304,6 +311,10 @@ class RepairManager:
         adverts: list[tuple[str, str | None, Advertisement, bluetooth.BluetoothServiceInfoBleak]] = []
         for info in bluetooth.async_discovered_service_info(self.hass, connectable=True):
             advert = parse_advertisement(info.service_data, info.manufacturer_data)
+            if info.time > now - STALE and info.rssi >= TOO_FAR and (doing := _doing(info)):
+                if self._sighted.get(info.address) != doing:
+                    self._sighted[info.address] = doing
+                    _LOGGER.info("Tuya device nearby: %s", _sighting(info))
             if advert is None or advert.bound:
                 continue
             uuid = self._identify(advert)
@@ -341,6 +352,8 @@ class RepairManager:
                 since=self.waiting[key].since if key in self.waiting else now,
             )
         changed = found.keys() != self.waiting.keys()
+        for key in self.waiting.keys() - found.keys():
+            _LOGGER.info("%s is no longer seen in pairing mode", self.waiting[key].name)
         self.waiting = found
         for key in found.keys() - before.keys():
             if now - self._failed_at.get(key, now) > NEW_START:
@@ -495,6 +508,44 @@ class RepairManager:
             self.refused = refused
             await self._store.async_save(self.saved)
         self._changed()
+
+    async def async_check_now(self) -> str:
+        """Check because the owner asked. Returns what was found."""
+        if self._lock.locked():
+            raise HomeAssistantError("Tuya Repair is busy. Try again in a minute.")
+        await self.async_refresh()
+        self._look()
+        scanners = [s for s in bluetooth.async_current_scanners(self.hass) if s.connectable]
+        seen = list(bluetooth.async_discovered_service_info(self.hass, connectable=False))
+        _LOGGER.info(
+            "Bluetooth adapters: %s. Devices in range: %d. Tuya devices: %s",
+            ", ".join(f"{s.name} ({'scanning' if s.scanning else 'not scanning'})" for s in scanners)
+            or "none",
+            len(seen),
+            "; ".join(_sighting(info) for info in seen if _doing(info)) or "none",
+        )
+        if self.refused:
+            raise HomeAssistantError(f"Could not check everything. {' '.join(self.refused.values())}")
+        state = self.state()
+        removed = [d for d in state["devices"] if d["state"] == "removed" and not d["sub"]]
+        found = []
+        for device in removed:
+            if device["waiting"]:
+                found.append(f"{device['name']} was removed and is in pairing mode.")
+            elif state["nearby"]:
+                found.append(f"{device['name']} was removed.")
+            else:
+                found.append(f"{device['name']} was removed and is not in pairing mode nearby.")
+        if not state["nearby"] and any(not d["waiting"] for d in removed):
+            if any(s.scanning for s in scanners):
+                found.append("Hold its setup button until the light blinks.")
+            else:
+                found.append("Home Assistant's Bluetooth is not scanning.")
+        if state["nearby"]:
+            found.append("A Tuya device that is not on your account is in pairing mode nearby.")
+        if not removed:
+            found.insert(0, "No devices are removed.")
+        return " ".join(found)
 
     async def _compare(self, refused: dict[str, str]) -> None:
         devices = await self.cloud.devices()
@@ -884,3 +935,22 @@ class RepairManager:
             ],
             "log": self.saved["log"][:100],
         }
+
+
+def _doing(info: bluetooth.BluetoothServiceInfoBleak) -> str | None:
+    """What a Tuya device nearby is doing, or None if it is not a Tuya device."""
+    if advert := parse_advertisement(info.service_data, info.manufacturer_data):
+        return "already set up" if advert.bound else "in pairing mode"
+    ours = (
+        MANUFACTURER_ID in info.manufacturer_data or {SERVICE_FD50, SERVICE_A201} & info.service_data.keys()
+    )
+    return "sending an incomplete advert" if ours else None
+
+
+def _sighting(info: bluetooth.BluetoothServiceInfoBleak) -> str:
+    """A Tuya device nearby, for Home Assistant's log."""
+    advert = parse_advertisement(info.service_data, info.manufacturer_data)
+    data = info.service_data.get(SERVICE_FD50) or info.service_data.get(SERVICE_A201) or b""
+    model = advert.product_id if advert else None
+    age = max(0, round(time.monotonic() - info.time))
+    return f"model {model}, {_doing(info)}, header {data[:4].hex()}, signal {info.rssi} dBm, {age} s ago"
