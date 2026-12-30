@@ -15,7 +15,7 @@ Smart Life routines that use them.
 
    [![Open this repository in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=rasmi&repository=tuya-repair&category=integration)
 2. Restart Home Assistant.
-3. Add the integration:
+3. Add the integration. Skip this step when updating:
 
    [![Add the integration](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=tuya_repair)
 
