@@ -291,8 +291,10 @@ class TuyaCloud:
             found += [_device(raw, home_id) for raw in _rows(listed) if raw.get("devId")]
         return found
 
-    async def pairing_token(self, home_id: str | None, uuid: str | None, address: str | None) -> PairingToken:
-        """Ask for a token, with the Bluetooth key when Tuya has one for the device."""
+    async def pairing_token(
+        self, home_id: str | None, uuid: str | None, secure: bool = True, by_mac: bool = False
+    ) -> PairingToken:
+        """Ask for a token, with the device's Bluetooth key for its security generation."""
         now = datetime.now(ZoneInfo(self._hass.config.time_zone)).strftime("%z")
         body = {"timeZone": f"{now[:3]}:{now[3:]}", "timeZoneId": self._hass.config.time_zone}
         action = "thing.m.device.token.create"
@@ -300,25 +302,38 @@ class TuyaCloud:
         value, short = _token(token, self.region)
         extra: Any = None
         if uuid:
-            named = {"uuid": uuid} | ({"mac": address} if address else {})
+            named = {"uuid": "", "mac": uuid} if by_mac else {"uuid": uuid, "mac": ""}
+            action, version = (
+                ("m.thing.device.auth.key.get", "3.0") if secure else ("thing.m.device.auth.key.get", "2.0")
+            )
             try:
-                extra = await self._first_of(
-                    home_id,
-                    ("m.thing.device.auth.key.get", "3.0", named),
-                    ("thing.m.device.auth.key.get", "2.0", {**named, "homeId": home_id}),
-                )
+                extra = await self._call(action, version, named, home_id)
             except SignedOutError:
                 raise
             except CloudError as err:
                 if err.code == "network":
                     raise
         extra = extra if isinstance(extra, dict) else {}
+        if code := extra.get("errorCode"):
+            raise CloudError(str(code), str(extra.get("errorMsg") or "Tuya will not add this device"))
         return PairingToken(
             value=value,
             auth_key=_hex16(extra.get("encryptedAuthKey") or extra.get("authKey")),
             auth_random=_hex16(extra.get("random")),
             short=short,
         )
+
+    async def security_settings(self, level: int) -> dict[str, Any]:
+        """What a device of this security level needs to register with Tuya."""
+        found = await self._call("thing.m.device.security.config", "1.0", {"securityLevel": level})
+        if isinstance(found, str):
+            try:
+                found = json.loads(found)
+            except ValueError:
+                found = None
+        if not isinstance(found, dict):
+            raise CloudError("unexpected", "Tuya sent no security settings")
+        return found
 
     async def _joined_with(self, token: PairingToken) -> set[str]:
         """IDs of the devices that used a token."""

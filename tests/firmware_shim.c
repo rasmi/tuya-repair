@@ -82,7 +82,8 @@ OPERATE_RET core_log_print_secure(BOOL_T c, const CORE_LOG_LEVEL_E l, const char
 void core_log_hex_dump(const CORE_LOG_LEVEL_E l, const char *f, const int n, const char *t, uint8_t w, uint8_t *b, uint16_t z) {}
 int mbedtls_base64_decode() { return 0; }
 int mbedtls_base64_encode() { return 0; }
-int tuya_register_center_save(RCS_E s, cJSON *j) { return OPRT_OK; }
+static char g_reg[4096];
+int tuya_register_center_save(RCS_E s, cJSON *j) { cJSON_PrintPreallocated(j, g_reg, sizeof g_reg, 0); return OPRT_OK; }
 
 static int on_netcfg(ble_netcfg_info_t *i) { g_info = *i; g_got++; return OPRT_OK; }
 
@@ -96,6 +97,7 @@ int fw_start(const char *uuid, const char *auth, const char *pid, int bound, con
     strcpy(g_client.activate.localkey, lk); strcpy(g_client.activate.seckey, sk);
     g_client.is_activated = bound;
     g_got = g_disconnected = g_head = g_tail = 0;
+    g_reg[0] = 0;
     tuya_ble_cfg_t cfg = {.client = &g_client, .device_name = "TYBLE"};
     int rt = tuya_ble_init(&cfg);
     if (rt == OPRT_OK) rt = ble_netcfg_start(on_netcfg);
@@ -118,3 +120,4 @@ int fw_read(uint8_t *out) { if (g_head == g_tail) return 0; int n = g_qlen[g_hea
 int fw_adv(uint8_t *a, uint8_t *r, int *rl) { memcpy(a, g_adv, g_advlen); memcpy(r, g_rsp, g_rsplen); *rl = g_rsplen; return g_advlen; }
 int fw_disconnected(void) { return g_disconnected; }
 int fw_netcfg(char *s, char *p, char *t) { strcpy(s, (char *)g_info.ssid); strcpy(p, (char *)g_info.passwd); strcpy(t, (char *)g_info.token); return g_got; }
+void fw_reg(char *r) { strcpy(r, g_reg); }

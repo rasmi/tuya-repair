@@ -31,11 +31,12 @@ from custom_components.tuya_repair import protocol as p
 from custom_components.tuya_repair import scenes as sc
 from custom_components.tuya_repair.diagnostics import async_get_config_entry_diagnostics
 
-from .fw import AUTH, PID, UUID, Firmware, cloud_keys
+from .fw import AUTH, PID, UUID, Firmware, OlderFeeder, cloud_keys
 
 OLD, NEW, LAMP = "oldfeederid0000000001", "newfeederid0000000002", "lampid00000000000003"
 NAMES = {OLD: "Feeder", NEW: "Feeder", LAMP: "Lamp"}
 DPS = {OLD: "3", NEW: "3", LAMP: "20"}
+SECURITY = {"psk": "s" * 1000}
 LAMP_UUID = "lampuuid12345678"
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=1024)
 APP = get_mobile_app_profile(TuyaMobileApp.SMART_LIFE)
@@ -80,6 +81,7 @@ class TuyaServers:
         self.sid = None
         self.down = False
         self.keys = True  # whether the feeder accepts the encrypted method
+        self.taken = False
         self.old_versions = False
         self.domain = {"mobileApiUrl": "https://a1.tuyaus.com", "regionCode": "UE"}
         self.token_list = True
@@ -167,7 +169,7 @@ class TuyaServers:
         assert self.sid, action
         if action == "m.life.home.space.list":
             return [{"gid": 77, "name": "Home"}]
-        assert gid == "77" or action == "thing.m.device.list.token", action
+        assert gid == "77" or action in ("thing.m.device.list.token", "thing.m.device.security.config"), action
         if action == "m.life.my.group.device.list":
             if self.blips:
                 self.blips -= 1
@@ -188,9 +190,16 @@ class TuyaServers:
             joined = self.used.get(body["token"])
             return {"successDevices": [{"id": joined}] if joined else [], "errorDevices": []}
         if action.endswith("device.auth.key.get"):
-            assert body["mac"]
+            assert body["mac"] == ""
+            if version == "2.0":
+                return {"encryptedAuthKey": OlderFeeder.KEY.hex(), "random": OlderFeeder.RANDOM.hex()}
+            if self.taken:
+                return {"errorCode": "DEVICE_ALREADY_BIND", "errorMsg": "added to another account"}
             key, rnd = cloud_keys(p.compress_uuid(body["uuid"]), AUTH if self.keys else "x" * 32)
             return {"encryptedAuthKey": key.hex(), "random": rnd.hex()}
+        if action == "thing.m.device.security.config":
+            assert body == {"securityLevel": 1}
+            return json.dumps(SECURITY)
         if action in ("m.scene.rule.simple.query", "thing.m.linkage.rule.query"):
             return [{k: r[k] for k in ("id", "name", "ruleGenre", "enabled")} for r in self.scenes.values()]
         if action == "m.scene.rule.detail":
@@ -236,6 +245,8 @@ class Radio:
 
     def __init__(self, servers):
         self.servers, self.fw, self.connections = servers, None, 0
+        self.report = None  # a WiFi problem the feeder reports instead of joining
+        self.last = None
         self.paths = [adapter("hci0", -60)]
         self.broken, self.tried = set(), []
         self.rssi = -50
@@ -271,6 +282,14 @@ class Radio:
                 if fw.net_config()[0]:
                     _n, ssid, password, token = fw.net_config()
                     assert (ssid, password) == ("Home", "pass word")
+                    assert fw.security() == (None if isinstance(fw, OlderFeeder) else SECURITY)
+                    if radio.report:
+                        fw.got.clear()
+                        fw.reply(p.CMD_NET_RESULT, bytes([radio.report]), p.MODE_PAIRING_V1)
+                        for out in fw.read():
+                            self.cb(None, bytearray(out))
+                        return
+                    radio.last = fw
                     servers.activate(token)
                     radio.fw = None
                     disconnected_callback(self)
@@ -321,6 +340,7 @@ async def world(hass, hass_ws_client):
         patch.object(m.bluetooth, "async_current_scanners", lambda _h: [x.scanner for x in radio.paths]),
         patch.object(adapters, "establish_connection", radio.connect),
         patch.object(ble, "REPLY_TIMEOUT", 0.2),
+        patch.object(ble, "PLAIN_TIMEOUT", 0.05),
         patch.object(ble, "HOLD_TIME", 0.2),
         patch.object(cloud, "async_get_clientsession", return_value=servers),
         patch.object(m, "SETTLE", 0),
@@ -730,6 +750,37 @@ async def test_one_bad_reply_while_joining_is_survived(world):
     assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
 
 
+async def test_device_of_the_first_security_generation_comes_back(world):
+    w = world
+    await add_entry(w, allow_plaintext=False)
+    await remove(w)
+    w.radio.fw = OlderFeeder()
+    await tick(w, 3)
+    assert w.radio.connections == 1 and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+
+
+async def test_device_reports_why_it_cannot_join(world):
+    w = world
+    await add_entry(w)
+    await remove(w)
+    w.radio.report, w.radio.fw = 3, OlderFeeder()
+    with patch.object(m, "RETRY_AFTER", (300,)):
+        await tick(w, 3)
+    assert any("could not be added back: the WiFi password is wrong" in n for n in notes(w.hass))
+    assert w.radio.fw.acks == [b"\0"]
+
+
+async def test_device_tuya_will_not_add(world):
+    w = world
+    w.servers.taken = True
+    await add_entry(w)
+    await remove(w)
+    with patch.object(m, "RETRY_AFTER", (300,)):
+        await reset_and_wait(w)
+    assert w.radio.connections == 0
+    assert any("added to another account" in n for n in notes(w.hass))
+
+
 async def test_no_plaintext_when_turned_off(world):
     w = world
     w.servers.keys = False
@@ -914,7 +965,7 @@ async def test_token_names_the_region_of_the_account(world, domain, region):
     w = world
     w.servers.domain = domain
     await add_entry(w)
-    assert (await manager_of(w).cloud.pairing_token("77", None, None)).value.startswith(f"{region}tok")
+    assert (await manager_of(w).cloud.pairing_token("77", None)).value.startswith(f"{region}tok")
 
 
 async def test_failure_leaves_the_steps_in_the_log(world, caplog):
@@ -940,7 +991,7 @@ async def test_home_assistant_log_helps_without_secrets(world, caplog):
     assert "m.scene.rule.detail 3.0 failed: nope (code API_OR_API_VERSION_WRONG)" in text
     assert "m.scene.rule.save 1.0 returned" in text and "Steps taken to add Feeder: model" in text
     assert len([r for r in ours if r.levelname == "WARNING" and "rule.detail 3.0" in r.getMessage()]) == 1
-    secrets = ("hunter", "pass word", "me@example.com", "ecode1", w.servers.sid, "s3cr", "tok0", UUID, "login1")
+    secrets = ("hunter", "pass word", "me@example.com", "ecode1", w.servers.sid, "s3cr", "tok0", UUID, "login1", "ssss")
     assert not [x for x in secrets if x in text]
 
 

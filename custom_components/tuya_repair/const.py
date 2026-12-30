@@ -2,7 +2,7 @@
 
 DOMAIN = "tuya_repair"
 TUYA_DOMAIN = "tuya"
-VERSION = "0.6.9"
+VERSION = "0.6.10"
 
 PANEL_URL = "tuya-repair"  # the page's address in Home Assistant
 

@@ -76,6 +76,8 @@ class Waiting:
     replaces: str | None  # the removed device it is, if only routines remember that one
     product_id: str | None
     version: int  # of Tuya's Bluetooth protocol
+    secure: bool  # which security generation it uses
+    by_mac: bool  # its hardware ID is an address
     info: bluetooth.BluetoothServiceInfoBleak
     since: float
 
@@ -216,7 +218,7 @@ class RepairManager:
         """Ask for a token that is never used, so a refusal shows before one is needed."""
         try:
             home_id = next(iter(await self.cloud.homes()), None)
-            await self.cloud.pairing_token(home_id, None, None)
+            await self.cloud.pairing_token(home_id, None)
         except CloudError as err:
             self.refused["token"] = f"Adding devices: {err}"
             self._log(f"Not allowed by Tuya. {self.refused['token']}", ok=False)
@@ -333,6 +335,8 @@ class RepairManager:
                 replaces=replaces,
                 product_id=product_id,
                 version=advert.version,
+                secure=advert.secure,
+                by_mac=advert.mac is not None,
                 info=info,
                 since=self.waiting[key].since if key in self.waiting else now,
             )
@@ -623,11 +627,12 @@ class RepairManager:
         self._set("pairing", device.name)
         before = {d.id for d in await self.cloud.devices()}
         home_id = device.home_id or self._likely_home() or next(iter(await self.cloud.homes()), None)
-        token = await self.cloud.pairing_token(home_id, device.uuid, device.info.address)
+        token = await self.cloud.pairing_token(home_id, device.uuid, device.secure, device.by_mac)
         self.refused.pop("token", None)
         key = "available" if token.auth_key and token.auth_random else "not available"
         steps = [
-            f"model {device.product_id}, Bluetooth version {device.version}, region {self.cloud.region}, encryption key {key}"
+            f"model {device.product_id}, Bluetooth version {device.version}, "
+            f"security {2 if device.secure else 1}, region {self.cloud.region}, encryption key {key}"
         ]
 
         async def online(method: str) -> Device:
@@ -642,7 +647,8 @@ class RepairManager:
                 self.settings[c.CONF_WIFI_PASSWORD],
                 device.uuid,
                 self.settings[c.CONF_ALLOW_PLAINTEXT],
-                device.version,
+                device.secure,
+                self.cloud.security_settings,
                 online,
                 steps,
             )
