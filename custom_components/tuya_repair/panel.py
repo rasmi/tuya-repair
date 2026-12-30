@@ -100,7 +100,7 @@ async def _act(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> Non
         if msg["action"] == "refresh":
             await manager.async_refresh()
         elif msg["action"] == "readd":
-            await manager.async_readd(msg["key"])
+            await manager.async_readd(msg["key"], msg.get("old_id"))
         elif msg["action"] == "replace":
             await manager.async_replace(msg["old_id"], msg["new_id"])
         elif msg["action"] == "sign_in":

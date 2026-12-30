@@ -27,7 +27,15 @@ from . import const as c
 from .ble import SetupError, async_send_wifi
 from .cloud import SCENE, CloudError, Device, SignedOutError, TuyaCloud
 from .protocol import SERVICE_A201, SERVICE_FD50, Advertisement, parse_advertisement
-from .scenes import async_repair_scenes, async_test_scenes, device_codes, ids_in, marked_removed, with_id
+from .scenes import (
+    async_repair_scenes,
+    async_test_scenes,
+    details,
+    device_codes,
+    ids_in,
+    marked_removed,
+    with_id,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +71,8 @@ class Waiting:
     name: str
     home_id: str | None
     known: bool
+    replaces: str | None  # the removed device it is, if only routines remember that one
+    product_id: str | None
     info: bluetooth.BluetoothServiceInfoBleak
     since: float
 
@@ -274,6 +284,7 @@ class RepairManager:
         """
         now = time.monotonic()
         found: dict[str, Waiting] = {}
+        adverts: list[tuple[str, str | None, Advertisement, bluetooth.BluetoothServiceInfoBleak]] = []
         for info in bluetooth.async_discovered_service_info(self.hass, connectable=True):
             advert = parse_advertisement(info.service_data, info.manufacturer_data)
             if advert is None or advert.bound:
@@ -282,13 +293,21 @@ class RepairManager:
             key = uuid or info.address
             if info.time <= max(now - STALE, self._ignore_before.get(key, 0)):
                 continue
+            adverts.append((key, uuid, advert, info))
+        new = [advert.product_id for key, _, advert, _ in adverts if key not in self.devices]
+        for key, uuid, advert, info in adverts:
             record = self.devices.get(key)
+            product_id = advert.product_id
+            lone = record is None and new.count(product_id) == 1
+            replaces = self._removed_of(product_id) if lone else None
             found[key] = Waiting(
                 key=key,
                 uuid=uuid,
-                name=record["name"] if record else "New Tuya device",
+                name=record["name"] if record else self._name(replaces) if replaces else "New Tuya device",
                 home_id=record["home_id"] if record else None,
                 known=record is not None,
+                replaces=replaces,
+                product_id=product_id,
                 info=info,
                 since=self.waiting[key].since if key in self.waiting else now,
             )
@@ -297,7 +316,11 @@ class RepairManager:
         for device in found.values():
             # A device that was never on this account could be a neighbour's, and
             # adding it means giving it the WiFi password. So the owner decides.
-            if not self._may_add(device) and not device.known and now - device.since >= SETTLE:
+            if (
+                not self._may_add(device)
+                and not (device.known or device.replaces)
+                and now - device.since >= SETTLE
+            ):
                 if device.key not in self._asked:
                     self._asked.add(device.key)
                     self._notify(
@@ -315,7 +338,38 @@ class RepairManager:
         """Whether to add it without being asked."""
         if device.key in self.settings.get(c.CONF_EXCLUDED, []):
             return False
-        return device.known or device.key in self.saved["allowed"]
+        return device.known or bool(device.replaces) or device.key in self.saved["allowed"]
+
+    def _only_in_routines(self) -> dict[str, set[str]]:
+        """Removed devices that were never seen on the account, with the functions used."""
+        ours = {i for r in self.devices.values() for i in (r["id"], *r["old_ids"])}
+        return {i: codes for i, codes in self._missing().items() if i not in ours}
+
+    def _removed_of(self, product_id: str | None) -> str | None:
+        """The removed device of this product, if there is exactly one."""
+        if not product_id:
+            return None
+        named = {i: p for rule in self.rules for i, (_, p) in details(rule).items() if p}
+        siblings = [set(d.codes) for d in self.current.values() if d.product_id == product_id]
+        found = [
+            device_id
+            for device_id, codes in self._only_in_routines().items()
+            if (
+                named[device_id] == product_id
+                if device_id in named
+                else codes and any(codes <= sibling for sibling in siblings)
+            )
+        ]
+        return found[0] if len(found) == 1 else None
+
+    def _ids(self, key: str) -> list[str]:
+        """Every ID a known device has had."""
+        return [self.devices[key]["id"], *self.devices[key]["old_ids"]]
+
+    def _name(self, device_id: str) -> str:
+        """What a removed device was called."""
+        names = (details(rule).get(device_id, ("", ""))[0] for rule in self.rules)
+        return next(filter(None, names), None) or self._old_name(device_id) or "Unknown device"
 
     # The regular checks
 
@@ -438,8 +492,8 @@ class RepairManager:
 
     # Putting a device back
 
-    async def async_readd(self, key: str) -> None:
-        """Add one device now, because the owner asked."""
+    async def async_readd(self, key: str, replaces: str | None = None) -> None:
+        """Add one device now, because the owner asked. They may say which removed device it is."""
         if self._lock.locked():
             raise HomeAssistantError("Another repair is running. Try again in a minute.")
         async with self._lock:
@@ -451,6 +505,8 @@ class RepairManager:
                 )
             if not self.cloud.signed_in or not self.settings[c.CONF_SSID]:
                 raise HomeAssistantError("Sign in and enter your WiFi details first.")
+            if replaces in self._only_in_routines() and not device.known:
+                device.replaces = replaces
             if not device.known and key not in self.saved["allowed"]:
                 self.saved["allowed"].append(key)
             if reason := await self._try(device):
@@ -517,7 +573,7 @@ class RepairManager:
         if device.key in self.saved["allowed"]:
             self.saved["allowed"].remove(device.key)
         self.current[joined.id] = joined
-        await self._returned(joined, ours=True)
+        await self._returned(joined, ours=True, replaces=device.replaces)
 
     def _likely_home(self) -> str | None:
         """The home whose scenes are missing a device."""
@@ -532,7 +588,7 @@ class RepairManager:
             BleakClient, ble_device, device.name, disconnected_callback=on_disconnect, max_attempts=3
         )
 
-    async def _returned(self, device: Device, ours: bool) -> None:
+    async def _returned(self, device: Device, ours: bool, replaces: str | None = None) -> None:
         """Use a device under its new ID from now on, and repair its scenes."""
         record = self.devices.get(device.uuid)
         self._remember(device)
@@ -547,7 +603,10 @@ class RepairManager:
             self._add_job(device.name, record["id"], device.id, rules)
         else:
             # First seen while already removed, so only its functions can link it to a scene.
-            fits = [old_id for old_id, codes in self._missing().items() if codes <= set(device.codes)]
+            missing = self._only_in_routines()
+            fits = [old_id for old_id, codes in missing.items() if codes <= set(device.codes)]
+            if replaces in missing:
+                fits = [replaces]
             if len(fits) == 1:
                 self._add_job(device.name, fits[0], device.id, self._rules_with(fits[0]))
         await self._run_jobs()
@@ -685,11 +744,24 @@ class RepairManager:
                 }
             )
         missing = self._missing()
+        waiting = {i: k for k in self.waiting.keys() & self.devices.keys() for i in self._ids(k)}
+        nearby = {w.replaces: w.key for w in self.waiting.values() if w.replaces}
+        waiting |= nearby
+        unmatched = []
         for device_id in missing.keys() - states.keys():
-            states[device_id] = (self._old_name(device_id) or "Unknown device", "removed")
+            states[device_id] = (self._name(device_id), "removed")
+            key = nearby.get(device_id)
+            if key is None:
+                unmatched.append(states[device_id][0])
             devices.append(
-                {"key": None, "name": states[device_id][0], "state": "removed", "waiting": False}
-                | {"automatic": False, "sub": False}
+                {
+                    "key": key,
+                    "name": states[device_id][0],
+                    "state": "removed",
+                    "waiting": key is not None,
+                    "automatic": key is not None and key not in excluded,
+                    "sub": False,
+                }
             )
         order = ("removed", "offline", "online")
         by_name = sorted(self.current.values(), key=lambda d: d.name.casefold())
@@ -706,7 +778,15 @@ class RepairManager:
                 key: settings[key] for key in (c.CONF_SSID, c.CONF_REPAIR_SCENES, c.CONF_ALLOW_PLAINTEXT)
             },
             "devices": sorted(devices, key=lambda d: (order.index(d["state"]), d["name"].casefold())),
-            "nearby": [{"key": w.key, "signal": w.info.rssi} for w in self.waiting.values() if not w.known],
+            "nearby": [
+                {
+                    "key": w.key,
+                    "signal": w.info.rssi,
+                    "maybe": unmatched[0] if len(unmatched) == 1 else None,
+                }
+                for w in self.waiting.values()
+                if not w.known and not w.replaces
+            ],
             "routines": [
                 {
                     "id": rule["id"],
@@ -718,6 +798,7 @@ class RepairManager:
                             "id": device_id,
                             "name": states.get(device_id, ("Shared device", ""))[0],
                             "state": states.get(device_id, ("", "shared"))[1],
+                            "waiting": waiting.get(device_id),
                             "fits": [
                                 {"id": d.id, "name": d.name}
                                 for d in by_name

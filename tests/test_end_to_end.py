@@ -9,6 +9,7 @@ import hashlib
 import json
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -96,7 +97,7 @@ class TuyaServers:
         }
 
     def uuid(self, device_id):
-        return LAMP_UUID if device_id == LAMP else UUID
+        return {LAMP: LAMP_UUID, "siblingfeederid000005": "uuidsibling000005"}.get(device_id, UUID)
 
     def remove(self, device_id=OLD):
         """Scenes stay and name the old device, marked or not, on or off, or lose its parts."""
@@ -418,7 +419,7 @@ async def test_can_happen_twice(world):
 
 @pytest.mark.parametrize("break_scenes", ["marked", "switched off"])
 async def test_device_removed_before_setup(world, break_scenes):
-    """Only scenes still name it. The owner confirms once, and the rest follows."""
+    """Only scenes still name it, and nothing tells its model. The owner confirms once."""
     w = world
     w.servers.break_scenes = break_scenes
     w.servers.remove()
@@ -432,7 +433,7 @@ async def test_device_removed_before_setup(world, break_scenes):
     assert w.radio.connections == 0  # never given the WiFi password unasked
     assert any("Is it yours?" in n for n in notes(w.hass))
     nearby = manager_of(w).state()["nearby"]
-    assert nearby == [{"key": UUID, "signal": -50}]
+    assert nearby == [{"key": UUID, "signal": -50, "maybe": "Unknown device"}]
     await act(w, "readd", key=nearby[0]["key"])
     assert manager_of(w).state()["nearby"] == []
     if break_scenes == "marked":
@@ -451,6 +452,69 @@ async def act(w, action, **data):
     return result
 
 
+SIBLING = "siblingfeederid000005"
+
+
+@pytest.mark.parametrize("known_by", ["sibling", "routine"])
+async def test_model_shows_which_removed_device_is_nearby(world, known_by):
+    """Removed before setup, but its model matches, so nobody has to confirm."""
+    w = world
+    if known_by == "sibling":
+        w.servers.devices[SIBLING] = 0
+    for rule in w.servers.scenes.values():
+        for item in rule["actions"]:
+            if item["entityId"] == OLD:
+                item["entityName"] = "Poe feeder"
+                if known_by == "routine":
+                    item["productId"] = PID
+    w.servers.remove()
+    sync(w)
+    await add_entry(w)
+    w.radio.fw = Firmware()
+    with patch.object(m, "SETTLE", 60):
+        await tick(w)
+        state = manager_of(w).state()
+    assert state["nearby"] == []
+    assert state["routines"][0]["devices"][0]["waiting"] == UUID
+    found = next(d for d in state["devices"] if d["name"] == "Poe feeder")
+    assert (found["key"], found["state"], found["waiting"], found["automatic"]) == (UUID, "removed", True, True)
+    await tick(w, 3)
+    assert w.radio.connections == 1 and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+    assert not any("Is it yours?" in n for n in notes(w.hass))
+
+
+@pytest.mark.parametrize("reason", ["two removed", "other model", "nothing removed", "excluded"])
+async def test_model_is_not_enough_when_unsure(world, reason):
+    w = world
+    w.servers.devices[SIBLING] = 0
+    if reason == "two removed":
+        w.servers.scenes["s1"]["actions"][0] |= {"entityId": "anotherfeederid000006", "devDelMark": True}
+    if reason != "nothing removed":
+        w.servers.remove()
+    else:
+        w.servers.scenes = {"s2": w.servers.scenes["s2"]}
+        del w.servers.devices[OLD]
+    sync(w)
+    await add_entry(w, excluded=[UUID] if reason == "excluded" else [])
+    if reason == "other model":
+        manager_of(w).current[SIBLING] = replace(manager_of(w).current[SIBLING], product_id="other")
+    await reset_and_wait(w)
+    assert w.radio.connections == 0
+
+
+async def test_owner_says_which_removed_device_is_nearby(world):
+    """Two are missing, so it can't be told apart. Adding it from a routine settles it."""
+    w = world
+    w.servers.scenes["s1"]["actions"][0] |= {"entityId": "anotherfeederid000006", "devDelMark": True}
+    w.servers.remove()
+    sync(w)
+    await add_entry(w)
+    await reset_and_wait(w)
+    assert w.radio.connections == 0
+    assert (await act(w, "readd", key=UUID, old_id=OLD))["success"]
+    assert w.servers.feeds(NEW) == ["Dinner"]
+
+
 async def test_scenes_of_a_device_replaced_before_setup(world):
     """It was added again under a new ID earlier, and the scenes still name the old one."""
     w = world
@@ -460,7 +524,8 @@ async def test_scenes_of_a_device_replaced_before_setup(world):
     await add_entry(w)
     routine = manager_of(w).state()["routines"][0]
     assert routine["name"] == "Breakfast"
-    assert routine["devices"] == [{"id": OLD, "name": "Unknown device", "state": "removed", "fits": [{"id": NEW, "name": "Feeder"}]}]
+    assert routine["devices"] == [{"id": OLD, "name": "Unknown device", "state": "removed", "waiting": None,
+                                   "fits": [{"id": NEW, "name": "Feeder"}]}]
     assert (await act(w, "replace", old_id=OLD, new_id=NEW))["success"]
     assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
 

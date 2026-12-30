@@ -43,7 +43,10 @@ const STYLE = `
     border: 1px solid var(--divider-color, #9e9e9e); border-radius: 8px; color: inherit;
     background: var(--primary-background-color, #fafafa); }
   input:focus-visible { outline: 2px solid var(--primary-color, #0277bd); outline-offset: 1px; }
-  form .text { max-width: 420px; }
+  .field { display: grid; gap: 4px; max-width: 420px; }
+  .secret { position: relative; }
+  .secret input.text { padding-right: 76px; }
+  .secret button { position: absolute; right: 2px; top: 2px; border: 0; padding: 0 14px; border-radius: 8px; }
   h3 { font-size: 15px; font-weight: 500; margin: 8px 0 0; }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; }
   .menu { border: 0; padding: 0 8px; font-size: 22px; }
@@ -68,6 +71,7 @@ class TuyaRepairPanel extends HTMLElement {
     this._working = null;
     this._choices = {};
     this._typed = {};
+    this._shown = {};
     this._settings = false;
   }
 
@@ -105,9 +109,21 @@ class TuyaRepairPanel extends HTMLElement {
   // Fields keep what was typed when the page redraws.
   _text(id, label, value, props = {}) {
     const input = el("input", { className: "text", type: "text", value: this._typed[id] ?? value ?? "", ...props });
+    input.id = id;
     input.dataset.id = id;
     input.oninput = () => { this._typed[id] = input.value; };
-    return el("label", {}, label, input);
+    const name = el("label", { htmlFor: id, textContent: label });
+    if (props.type !== "password") return el("div", { className: "field" }, name, input);
+    const toggle = el("button", { type: "button" });
+    toggle.dataset.id = `${id}-show`;
+    const update = () => {
+      input.type = this._shown[id] ? "text" : "password";
+      toggle.textContent = this._shown[id] ? "Hide" : "Show";
+      toggle.ariaLabel = `${toggle.textContent} the characters`;
+    };
+    toggle.onclick = () => { this._shown[id] = !this._shown[id]; update(); };
+    update();
+    return el("div", { className: "field" }, name, el("div", { className: "secret" }, input, toggle));
   }
 
   _check(id, label, value, note) {
@@ -129,6 +145,7 @@ class TuyaRepairPanel extends HTMLElement {
       const value = (field) => form.querySelector(`[data-id="${CSS.escape(field)}"]`)?.value ?? "";
       if (await this._act(id, account, action, data(value), done)) {
         this._typed = {};
+        this._shown = {};
         this._settings = false;
         this._render();
       }
@@ -166,9 +183,9 @@ class TuyaRepairPanel extends HTMLElement {
     const checked = (id, value) => this._typed[id] ?? value;
     const out = this._button("sign-out", "Sign out", account, "sign_out", {}, "Signed out.");
     const signOut = out.onclick;
-    out.onclick = () => { this._settings = false; this._typed = {}; signOut(); };
+    out.onclick = () => { this._settings = false; this._typed = {}; this._shown = {}; signOut(); };
     const cancel = el("button", { type: "button", textContent: "Cancel" });
-    cancel.onclick = () => { this._settings = false; this._typed = {}; this._render(); };
+    cancel.onclick = () => { this._settings = false; this._typed = {}; this._shown = {}; this._render(); };
     return el("section", {}, el("h2", { textContent: "Settings" }),
       this._form("save", "Save", account, "settings", (value) => {
         const settings = {
@@ -256,26 +273,36 @@ class TuyaRepairPanel extends HTMLElement {
 
   _nearby(account, device) {
     return this._row("New Tuya device nearby",
-      `Not on your account. Adding it shares your WiFi details with it. Signal: ${device.signal} dBm.`,
+      `Not on your account. ${device.maybe ? `Could be ${device.maybe}. ` : ""}Adding it shares your WiFi details with it. Signal: ${device.signal} dBm.`,
       this._state(["warn", "In pairing mode"]),
       this._button(`readd-${device.key}`, "It's mine, add it", account, "readd", { key: device.key }, "The device was added."));
   }
 
   _fix(account, routine, device) {
     const id = `fix-${routine.id}-${device.id}`;
-    if (!device.fits.length) {
+    if (device.waiting) {
+      return el("div", { className: "fix" },
+        el("span", { className: "note", textContent: `${device.name} was removed and is ready to be re-added.` }),
+        this._button(id, "Re-add and repair", account, "readd", { key: device.waiting }, `${device.name} is back.`));
+    }
+    const near = account.nearby.filter((other) => other.maybe === device.name);
+    const fits = [...(near.length === 1 ? [{ id: "", key: near[0].key, name: "New Tuya device nearby" }] : []), ...device.fits]
+      .map((fit) => ({ ...fit, value: fit.key ? `add ${fit.key}` : fit.id }));
+    if (!fits.length) {
       return el("div", { className: "fix note", textContent:
         `${device.name} was removed. Repaired when it is back.` });
     }
-    const chosen = this._choices[id] || (device.fits.length === 1 ? device.fits[0].id : "");
+    const chosen = this._choices[id] || (fits.length === 1 || fits[0].key ? fits[0].value : "");
     const select = el("select", { ariaLabel: `Replacement for ${device.name}` },
       el("option", { value: "", textContent: "Choose a device" }),
-      ...device.fits.map((fit) => el("option", { value: fit.id, textContent: fit.name })));
+      ...fits.map((fit) => el("option", { value: fit.value, textContent: fit.name })));
     select.dataset.id = `${id}-select`;
     select.value = chosen;
     select.onchange = () => { this._choices[id] = select.value; this._render(); };
-    const button = this._button(id, "Repair", account, "replace", { old_id: device.id, new_id: chosen },
-      "Repaired.");
+    const add = fits.find((fit) => fit.key && fit.value === chosen);
+    const button = add
+      ? this._button(id, "Add and repair", account, "readd", { key: add.key, old_id: device.id }, "Repaired.")
+      : this._button(id, "Repair", account, "replace", { old_id: device.id, new_id: chosen }, "Repaired.");
     button.disabled = button.disabled || !chosen;
     return el("div", { className: "fix" },
       el("span", { className: "note", textContent: `${device.name} was removed. Replace with:` }),

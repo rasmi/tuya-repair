@@ -29,7 +29,9 @@ Open **Tuya Repair** in the sidebar, sign in to Smart Life and enter your WiFi d
   different device instead, choose it and select **Repair**.
 - **Log** lists re-added devices and repaired routines.
 
-A device that was never on your account is only added when you select **It's mine, add it**.
+A nearby device is added automatically when it was on your account, or when its model matches the one
+removed device your routines still use. Any other device is only added when you select **It's mine, add
+it**.
 
 Select **Settings** to exclude devices, change the WiFi network or sign out.
 

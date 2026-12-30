@@ -26,7 +26,15 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: RepairC
         "status": manager.status,
         "detail": manager.detail,
         "devices": list(manager.devices.values()),
-        "waiting": [{"known": w.known, "id_readable": bool(w.uuid)} for w in manager.waiting.values()],
+        "waiting": [
+            {
+                "known": w.known,
+                "id_readable": bool(w.uuid),
+                "product_id": w.product_id,
+                "replaces": w.replaces,
+            }
+            for w in manager.waiting.values()
+        ],
         "saved_scenes": manager.saved["scenes"],
         "refused": manager.refused,
         "log": manager.saved["log"],

@@ -34,6 +34,18 @@ def marked_removed(rule: Rule) -> dict[str, bool]:
     return {i["entityId"]: bool(i["devDelMark"]) for i in _parts(rule) if i.get("devDelMark") is not None}
 
 
+def details(rule: Rule) -> dict[str, tuple[str, str]]:
+    """The name and product ID of each device, where the scene has them."""
+    found: dict[str, tuple[str, str]] = {}
+    for item in _parts(rule):
+        name, product_id = found.get(item.get("entityId", ""), ("", ""))
+        found[item.get("entityId", "")] = (
+            name or str(item.get("entityName") or ""),
+            product_id or str(item.get("productId") or ""),
+        )
+    return found
+
+
 def device_codes(rule: Rule) -> dict[str, set[str]]:
     """The devices a scene uses, with the functions it uses of each."""
     found: dict[str, set[str]] = {}
