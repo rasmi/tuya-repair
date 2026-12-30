@@ -24,6 +24,14 @@ def test_advert_identifies_the_reset_device(uuid):
     assert (ad.product_id, ad.uuid) == (PID, uuid)
 
 
+def test_unreadable_product_id_means_paired():
+    """Some paired devices only show it by encrypting their product ID."""
+    service = {p.SERVICE_FD50: b"\x43\x04\x00\x10" + bytes(range(150, 166))}
+    assert p.parse_advertisement(service, {}).bound
+    service = {p.SERVICE_A201: b"\0" + bytes(range(150, 166))}
+    assert p.parse_advertisement(service, {}).bound
+
+
 def test_advert_of_paired_device_says_bound():
     ad = p.parse_advertisement(*Firmware(bound=True).advert())
     assert ad.bound

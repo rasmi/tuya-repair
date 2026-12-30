@@ -75,6 +75,7 @@ class Waiting:
     known: bool
     replaces: str | None  # the removed device it is, if only routines remember that one
     product_id: str | None
+    version: int  # of Tuya's Bluetooth protocol
     info: bluetooth.BluetoothServiceInfoBleak
     since: float
 
@@ -331,6 +332,7 @@ class RepairManager:
                 known=record is not None,
                 replaces=replaces,
                 product_id=product_id,
+                version=advert.version,
                 info=info,
                 since=self.waiting[key].since if key in self.waiting else now,
             )
@@ -624,7 +626,9 @@ class RepairManager:
         token = await self.cloud.pairing_token(home_id, device.uuid, device.info.address)
         self.refused.pop("token", None)
         key = "available" if token.auth_key and token.auth_random else "not available"
-        steps = [f"model {device.product_id}, region {self.cloud.region}, encryption key {key}"]
+        steps = [
+            f"model {device.product_id}, Bluetooth version {device.version}, region {self.cloud.region}, encryption key {key}"
+        ]
 
         async def online(method: str) -> Device:
             self._set("joining", f"{device.name}: WiFi details sent ({method})")
@@ -638,6 +642,7 @@ class RepairManager:
                 self.settings[c.CONF_WIFI_PASSWORD],
                 device.uuid,
                 self.settings[c.CONF_ALLOW_PLAINTEXT],
+                device.version,
                 online,
                 steps,
             )

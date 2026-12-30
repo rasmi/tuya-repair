@@ -84,7 +84,7 @@ class _Link:
             return None
 
     async def answered(self) -> bool:
-        """Whether anything at all comes back, or the device hangs up."""
+        """Whether anything but a refusal comes back, or the device hangs up."""
         reply = asyncio.create_task(self.replies.get())
         closed = asyncio.create_task(self.closed.wait())
         done, pending = await asyncio.wait(
@@ -92,7 +92,10 @@ class _Link:
         )
         for task in pending:
             task.cancel()
-        return bool(done)
+        if reply not in done:
+            return bool(done)
+        message = reply.result()
+        return not (message and message.command == p.CMD_NET_CONFIG and message.data[:1] not in (b"", b"\0"))
 
 
 async def async_send_wifi[T](
@@ -102,6 +105,7 @@ async def async_send_wifi[T](
     password: str,
     uuid: str | None,
     allow_plaintext: bool,
+    version: int,
     wait: Callable[[str], Awaitable[T]],
     steps: list[str],
 ) -> T:
@@ -109,14 +113,14 @@ async def async_send_wifi[T](
     payload = p.net_config(token.value, ssid, password)
     if token.auth_key and token.auth_random and uuid:
         try:
-            return await _attempt(connect, payload, token, p.compress_uuid(uuid), wait, steps)
+            return await _attempt(connect, payload, token, p.compress_uuid(uuid), version, wait, steps)
         except _NoAnswer:
             if not allow_plaintext:
                 raise
             steps.append("no answer to the encrypted handshake")
     elif not allow_plaintext:
         raise SetupError("Tuya sent no Bluetooth key and the unencrypted fallback is off")
-    return await _attempt(connect, payload, None, None, wait, steps)
+    return await _attempt(connect, payload, None, None, version, wait, steps)
 
 
 async def _attempt[T](
@@ -124,11 +128,13 @@ async def _attempt[T](
     payload: bytes,
     token: PairingToken | None,
     ident: bytes | None,
+    version: int,
     wait: Callable[[str], Awaitable[T]],
     steps: list[str],
 ) -> T:
     encrypted = token is not None
-    link = _Link(p.Session(token.auth_key, token.auth_random) if token else p.Session(), steps)
+    keys = (token.auth_key, token.auth_random) if token else (None, None)
+    link = _Link(p.Session(*keys, version), steps)
     try:
         link.client = await connect(link.on_disconnect)
     except (BleakError, TimeoutError) as err:

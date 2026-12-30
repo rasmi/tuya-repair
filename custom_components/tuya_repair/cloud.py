@@ -336,10 +336,13 @@ class TuyaCloud:
         """Wait until the device is on the account again."""
         started = time.time() - 120  # allows for a clock that is a little off
         deadline = time.monotonic() + timeout
+        noted = False
         while True:
             joined: set[str] = set()
             try:
-                joined = await self._joined_with(token)
+                if (joined := await self._joined_with(token)) and not noted:
+                    noted = True
+                    _LOGGER.info("Tuya says %d device(s) used the pairing token", len(joined))
             except SignedOutError:
                 raise
             except CloudError:
@@ -458,7 +461,16 @@ def _region_of(server: str) -> str:
 def _token(raw: Any, region: str) -> tuple[str, str]:
     """The token a device needs, and the part of it Tuya looks it up by."""
     if isinstance(raw, dict) and raw.get("token") and raw.get("secret"):
-        return f"{raw.get('region') or region}{raw['token']}{raw['secret']}", raw["token"]
+        token, secret, given = raw["token"], raw["secret"], raw.get("region")
+        _LOGGER.info(
+            "Pairing token: %d characters, secret %d, its region %s, account region %s",
+            len(token),
+            len(secret),
+            given,
+            region,
+        )
+        # The app uses the account's region, whatever comes with the token.
+        return f"{region or given}{token}{secret}", token
     text = raw.get("token") if isinstance(raw, dict) else raw
     if isinstance(text, str) and len(text) > 10:  # region, token and secret in one
         return text, text[2:10]

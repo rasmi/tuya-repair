@@ -122,8 +122,9 @@ class DeviceInfo:
 class Session:
     """Encodes and decodes messages for a single Bluetooth connection."""
 
-    def __init__(self, auth_key: bytes | None = None, auth_random: bytes | None = None):
+    def __init__(self, auth_key: bytes | None = None, auth_random: bytes | None = None, version: int = 3):
         """Start a session. The key and random come from a Tuya Bluetooth token."""
+        self._version = version
         self._auth_key = auth_key
         self._auth_random = auth_random
         self._pairing_key: bytes | None = None
@@ -165,7 +166,7 @@ class Session:
         while pos < len(envelope):
             header = _varint(len(packets))
             if not packets:
-                header += _varint(len(envelope)) + bytes([0x30 | self._frame])
+                header += _varint(len(envelope)) + bytes([self._version << 4 | self._frame])
             room = PACKET_SIZE - len(header)
             packets.append(header + envelope[pos : pos + room])
             pos += room
@@ -284,11 +285,18 @@ class Advertisement:
     product_id: str | None
     bound: bool
     uuid_bytes: bytes | None
+    version: int = 3
 
     @property
     def uuid(self) -> str | None:
         """The device's permanent hardware ID, as Tuya's cloud lists it."""
         return expand_uuid(self.uuid_bytes) if self.uuid_bytes else None
+
+
+def _readable(ident: bytes) -> str | None:
+    """A product ID. A paired device encrypts it, which leaves unreadable bytes."""
+    text = ident.rstrip(b"\0")
+    return text.decode() if text.isalnum() else None
 
 
 def parse_advertisement(
@@ -305,14 +313,18 @@ def parse_advertisement(
         size = data[3]
         ident = data[4 : 4 + size]
         if not bound and data[2] == 0 and len(ident) == size:
-            product_id = ident.rstrip(b"\0").decode("ascii", "replace")
+            product_id = _readable(ident)
+            bound = product_id is None
         id_key = data[: 4 + size]
         id_pos, flag_pos = 4, 3
+        version = data[0] >> 4
     elif (data := service_data.get(SERVICE_A201)) and len(data) > 1:
         if data[0] == 0:
-            product_id = data[1:].rstrip(b"\0").decode("ascii", "replace")
+            product_id = _readable(data[1:])
+            bound = None if product_id else True
         id_key = data[1:]
         id_pos, flag_pos = 6, 0
+        version = maker[1] if maker and len(maker) > 1 else 3
     else:
         return None
 
@@ -325,4 +337,4 @@ def parse_advertisement(
             uuid_bytes = _aes(key, key, cipher, False)
     if bound is None:
         return None
-    return Advertisement(product_id, bound, uuid_bytes)
+    return Advertisement(product_id, bound, uuid_bytes, version if version in (3, 4) else 3)
