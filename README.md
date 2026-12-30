@@ -6,7 +6,7 @@ Smart Life routines that use them.
 ## Requirements
 
 - Home Assistant 2026.2 or later, with a Bluetooth adapter
-- The [Tuya integration](https://www.home-assistant.io/integrations/tuya/), signed in
+- A Smart Life account with a password
 - Tuya devices with WiFi and Bluetooth, within Bluetooth range
 
 ## Install
@@ -15,13 +15,13 @@ Smart Life routines that use them.
 
    [![Open this repository in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=rasmi&repository=tuya-repair&category=integration)
 2. Restart Home Assistant.
-3. Add the integration and enter your WiFi details:
+3. Add the integration:
 
    [![Add the integration](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=tuya_repair)
 
 ## Use
 
-Open **Tuya Repair** in the sidebar.
+Open **Tuya Repair** in the sidebar, sign in to Smart Life and enter your WiFi details.
 
 - **Devices** shows whether each device is online, offline or removed. Removed devices are added back
   automatically. **Re-add** does it now.
@@ -31,14 +31,20 @@ Open **Tuya Repair** in the sidebar.
 
 A device that was never on your account is only added when you select **It's mine, add it**.
 
-To exclude devices or change the WiFi network, go to **Settings > Devices & services > Tuya Repair >
-Configure**.
+Select **Settings** to exclude devices, change the WiFi network or sign out.
 
-## WiFi password
+## Sign-in and passwords
+
+Tuya Repair signs in the way the Smart Life app does. Tuya does not officially support this for other
+software. Your Smart Life password is sent to Tuya and not stored. The signed-in session is stored in
+Home Assistant.
+
+If you use Google or Apple to sign in to Smart Life, set a password in the app first. Accounts that need a
+verification code at sign-in are not supported.
 
 Your WiFi password is stored in Home Assistant and sent to devices over Bluetooth when they are added
 back. Devices that don't support encrypted setup receive it unencrypted. To prevent that, turn off
-**Allow unencrypted Bluetooth setup** under **Configure**.
+**Allow unencrypted Bluetooth setup** in **Settings**.
 
 ## Development
 

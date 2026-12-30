@@ -71,10 +71,22 @@ def _subscribe(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> Non
     {
         vol.Required("type"): f"{c.DOMAIN}/act",
         vol.Required("entry_id"): str,
-        vol.Required("action"): vol.In(["refresh", "readd", "replace", "test"]),
+        vol.Required("action"): vol.In(
+            ["refresh", "readd", "replace", "test", "sign_in", "sign_out", "settings"]
+        ),
         vol.Optional("key"): str,
         vol.Optional("old_id"): str,
         vol.Optional("new_id"): str,
+        vol.Optional("country_code"): vol.All(str, vol.Match(r"^\s*\+?\d{1,4}\s*$")),
+        vol.Optional("username"): str,
+        vol.Optional("password"): str,
+        vol.Optional("settings"): {
+            vol.Optional(c.CONF_SSID): vol.All(str, vol.Length(max=32)),
+            vol.Optional(c.CONF_WIFI_PASSWORD): vol.All(str, vol.Length(max=64)),
+            vol.Optional(c.CONF_EXCLUDED): [str],
+            vol.Optional(c.CONF_REPAIR_SCENES): bool,
+            vol.Optional(c.CONF_ALLOW_PLAINTEXT): bool,
+        },
     }
 )
 @websocket_api.require_admin
@@ -91,6 +103,12 @@ async def _act(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> Non
             await manager.async_readd(msg["key"])
         elif msg["action"] == "replace":
             await manager.async_replace(msg["old_id"], msg["new_id"])
+        elif msg["action"] == "sign_in":
+            await manager.async_sign_in(msg["country_code"], msg["username"], msg["password"])
+        elif msg["action"] == "sign_out":
+            await manager.async_sign_out()
+        elif msg["action"] == "settings":
+            await manager.async_change_settings(msg["settings"])
         else:
             text = await manager.async_test()
     except HomeAssistantError as err:

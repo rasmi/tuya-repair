@@ -2,14 +2,22 @@
 
 DOMAIN = "tuya_repair"
 TUYA_DOMAIN = "tuya"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 PANEL_URL = "tuya-repair"  # the page's address in Home Assistant
 
-CONF_TUYA_ENTRY = "tuya_entry"  # which entry of the Tuya integration is used
-CONF_DEVICES = "devices"  # shown in the settings screen
+CONF_ACCOUNT = "account"  # the Smart Life sign-in, without the password
 CONF_EXCLUDED = "excluded"  # hardware IDs the owner unchecked
 CONF_SSID = "ssid"
 CONF_WIFI_PASSWORD = "wifi_password"
 CONF_REPAIR_SCENES = "repair_scenes"
 CONF_ALLOW_PLAINTEXT = "allow_plaintext"
+
+DEFAULTS = {
+    CONF_ACCOUNT: None,
+    CONF_EXCLUDED: [],
+    CONF_SSID: "",
+    CONF_WIFI_PASSWORD: "",
+    CONF_REPAIR_SCENES: True,
+    CONF_ALLOW_PLAINTEXT: True,
+}

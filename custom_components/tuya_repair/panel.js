@@ -33,6 +33,19 @@ const STYLE = `
   .alert { padding: 12px 16px; border-left: 4px solid var(--error-color, #c62828); line-height: 1.5; }
   .alert.info { border-color: var(--primary-color, #0277bd); }
   time { color: var(--secondary-text-color, #616161); font-size: 14px; flex: 0 0 150px; }
+  form { padding: 4px 16px 16px; display: grid; gap: 14px; max-width: 420px; }
+  form.wide { max-width: none; }
+  label { display: grid; gap: 4px; font-size: 14px; }
+  label.check { grid-template-columns: 24px 1fr; align-items: start; font-size: 16px; line-height: 24px; }
+  label.check input { width: 20px; height: 20px; margin: 2px 0; accent-color: var(--primary-color, #0277bd); }
+  label.check .note { grid-column: 2; margin: 0; }
+  input.text { font: inherit; font-size: 16px; min-height: 44px; box-sizing: border-box; width: 100%; padding: 0 12px;
+    border: 1px solid var(--divider-color, #9e9e9e); border-radius: 8px; color: inherit;
+    background: var(--primary-background-color, #fafafa); }
+  input:focus-visible { outline: 2px solid var(--primary-color, #0277bd); outline-offset: 1px; }
+  form .text { max-width: 420px; }
+  h3 { font-size: 15px; font-weight: 500; margin: 8px 0 0; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
   .menu { border: 0; padding: 0 8px; font-size: 22px; }
 `;
 
@@ -54,6 +67,8 @@ class TuyaRepairPanel extends HTMLElement {
     this._message = null;
     this._working = null;
     this._choices = {};
+    this._typed = {};
+    this._settings = false;
   }
 
   set hass(hass) {
@@ -87,7 +102,105 @@ class TuyaRepairPanel extends HTMLElement {
     });
   }
 
+  // Fields keep what was typed when the page redraws.
+  _text(id, label, value, props = {}) {
+    const input = el("input", { className: "text", type: "text", value: this._typed[id] ?? value ?? "", ...props });
+    input.dataset.id = id;
+    input.oninput = () => { this._typed[id] = input.value; };
+    return el("label", {}, label, input);
+  }
+
+  _check(id, label, value, note) {
+    const input = el("input", { type: "checkbox", checked: this._typed[id] ?? value });
+    input.dataset.id = id;
+    input.onchange = () => { this._typed[id] = input.checked; };
+    return el("label", { className: "check" }, input, el("span", { textContent: label }),
+      note ? el("span", { className: "note", textContent: note }) : null);
+  }
+
+  _form(id, label, account, action, data, done, fields, extra = [], className = "") {
+    const button = this._button(id, label, account, action, {}, done);
+    button.type = "submit";
+    button.onclick = null;
+    const form = el("form", { className }, ...fields, el("div", { className: "actions" }, button, ...extra));
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (button.disabled) return;
+      const value = (field) => form.querySelector(`[data-id="${CSS.escape(field)}"]`)?.value ?? "";
+      if (await this._act(id, account, action, data(value), done)) {
+        this._typed = {};
+        this._settings = false;
+        this._render();
+      }
+    };
+    return form;
+  }
+
+  _signIn(account) {
+    return el("section", {}, el("h2", { textContent: "Sign in to Smart Life" }),
+      this._form("sign-in", "Sign in", account, "sign_in",
+        (value) => ({ country_code: value("country"), username: value("username"), password: value("password") }),
+        "Signed in.", [
+          el("div", { className: "note", textContent: "Your password is sent to Tuya and is not stored." }),
+          this._text("country", "Country code", account.country_code,
+            { required: true, inputMode: "tel", pattern: "\\s*\\+?[0-9]{1,4}\\s*", placeholder: "1", autocomplete: "tel-country-code" }),
+          this._text("username", "Email or phone number", account.username, { required: true, autocomplete: "username" }),
+          this._text("password", "Password", "", { required: true, type: "password", autocomplete: "current-password" }),
+          el("div", { className: "note", textContent:
+            "If you use Google or Apple to sign in, set a password in the Smart Life app first." }),
+        ]));
+  }
+
+  _wifi(account) {
+    return el("section", {}, el("h2", { textContent: "WiFi for your devices" }),
+      this._form("wifi", "Save", account, "settings",
+        (value) => ({ settings: { ssid: value("ssid"), wifi_password: value("wifi-password") } }), "Saved.", [
+          el("div", { className: "note", textContent: "Sent to removed devices over Bluetooth so they can reconnect." }),
+          this._text("ssid", "WiFi name (2.4 GHz)", "", { required: true, maxLength: 32, autocomplete: "off" }),
+          this._text("wifi-password", "WiFi password", "", { type: "password", maxLength: 64, autocomplete: "off" }),
+        ]));
+  }
+
+  _settingsForm(account) {
+    const own = account.devices.filter((device) => device.key && !device.sub);
+    const checked = (id, value) => this._typed[id] ?? value;
+    const out = this._button("sign-out", "Sign out", account, "sign_out", {}, "Signed out.");
+    const signOut = out.onclick;
+    out.onclick = () => { this._settings = false; this._typed = {}; signOut(); };
+    const cancel = el("button", { type: "button", textContent: "Cancel" });
+    cancel.onclick = () => { this._settings = false; this._typed = {}; this._render(); };
+    return el("section", {}, el("h2", { textContent: "Settings" }),
+      this._form("save", "Save", account, "settings", (value) => {
+        const settings = {
+          ssid: value("ssid"),
+          repair_scenes: checked("repair", account.settings.repair_scenes),
+          allow_plaintext: checked("plain", account.settings.allow_plaintext),
+          excluded: own.filter((d) => !checked(`auto-${d.key}`, d.automatic)).map((d) => d.key),
+        };
+        if (value("wifi-password") || settings.ssid !== account.settings.ssid) {
+          settings.wifi_password = value("wifi-password");
+        }
+        return { settings };
+      }, "Saved.", [
+        el("h3", { textContent: "Re-add automatically" }),
+        ...(own.length ? own.map((d) => this._check(`auto-${d.key}`, d.name, d.automatic))
+          : [el("div", { className: "note", textContent: "No devices." })]),
+        el("h3", { textContent: "Routines" }),
+        this._check("repair", "Repair automatically", account.settings.repair_scenes),
+        el("h3", { textContent: "WiFi" }),
+        this._text("ssid", "WiFi name (2.4 GHz)", account.settings.ssid, { required: true, maxLength: 32, autocomplete: "off" }),
+        this._text("wifi-password", "WiFi password", "",
+          { type: "password", maxLength: 64, autocomplete: "off", placeholder: "Unchanged" }),
+        this._check("plain", "Allow unencrypted Bluetooth setup", account.settings.allow_plaintext,
+          "Sends the WiFi password unencrypted to devices that don't support encrypted setup."),
+        el("h3", { textContent: "Smart Life account" }),
+        el("div", { className: "note", textContent: account.username }),
+        el("div", { className: "actions" }, out),
+      ], [cancel], "wide"));
+  }
+
   async _act(id, account, action, data, done) {
+    let worked = true;
     this._working = id;
     this._message = null;
     this._render();
@@ -97,10 +210,12 @@ class TuyaRepairPanel extends HTMLElement {
       });
       this._message = { text: result.text || done };
     } catch (err) {
+      worked = false;
       this._message = { bad: true, text: err.message || String(err) };
     }
     this._working = null;
     this._render();
+    return worked;
   }
 
   _button(id, label, account, action, data, done) {
@@ -190,14 +305,13 @@ class TuyaRepairPanel extends HTMLElement {
   }
 
   _account(account) {
+    if (!account.signed_in) return [this._signIn(account)];
+    if (!account.settings.ssid) return [this._wifi(account)];
+    if (this._settings) return [this._settingsForm(account)];
     const parts = [];
     if (account.refused.length) {
-      parts.push(el("section", { className: "alert" }, el("strong", { textContent: "Not allowed by Tuya" }),
+      parts.push(el("section", { className: "alert" }, el("strong", { textContent: "Problem with Tuya" }),
         ...account.refused.map((text) => el("div", { textContent: text }))));
-    }
-    if (!account.wifi) {
-      parts.push(el("section", { className: "alert", textContent:
-        "No WiFi set. Enter it under Settings > Devices & services > Tuya Repair > Configure." }));
     }
     if (account.status in BUSY) {
       parts.push(el("section", { className: "alert info", textContent: `${BUSY[account.status]}: ${account.detail || ""}` }));
@@ -219,7 +333,9 @@ class TuyaRepairPanel extends HTMLElement {
   }
 
   _render() {
-    const focused = this._root.activeElement?.dataset?.id;
+    const active = this._root.activeElement;
+    const focused = active?.dataset?.id;
+    const cursor = active?.className === "text" ? [active.selectionStart, active.selectionEnd] : null;
     const header = el("header", {});
     if (this._hass && (this.narrow || this._hass.dockedSidebar === "always_hidden")) {
       const menu = el("button", { className: "menu", textContent: "☰", ariaLabel: "Open the sidebar" });
@@ -228,7 +344,13 @@ class TuyaRepairPanel extends HTMLElement {
     }
     header.append(el("h1", { textContent: "Tuya Repair" }));
     const accounts = this._accounts || [];
-    for (const account of accounts) header.append(this._button("refresh", "Check now", account, "refresh", {}, "Up to date."));
+    for (const account of accounts) {
+      if (!account.signed_in || !account.settings.ssid || this._settings) continue;
+      const settings = el("button", { type: "button", textContent: "Settings" });
+      settings.dataset.id = "settings";
+      settings.onclick = () => { this._settings = true; this._message = null; this._render(); };
+      header.append(this._button("refresh", "Check now", account, "refresh", {}, "Up to date."), settings);
+    }
     const main = el("main", {});
     if (this._message) {
       const box = el("section", { className: this._message.bad ? "alert" : "alert info", textContent: this._message.text });
@@ -239,7 +361,9 @@ class TuyaRepairPanel extends HTMLElement {
     else if (!accounts.length) main.append(el("p", { textContent: "Tuya Repair is restarting. Reload the page." }));
     for (const account of accounts) main.append(...this._account(account));
     this._root.replaceChildren(el("style", { textContent: STYLE }), header, main);
-    if (focused) this._root.querySelector(`[data-id="${CSS.escape(focused)}"]`)?.focus();
+    const again = focused && this._root.querySelector(`[data-id="${CSS.escape(focused)}"]`);
+    if (again) again.focus();
+    if (again && cursor) again.setSelectionRange(...cursor);
   }
 }
 

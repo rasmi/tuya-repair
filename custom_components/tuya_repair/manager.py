@@ -25,14 +25,14 @@ from homeassistant.helpers.storage import Store
 
 from . import const as c
 from .ble import SetupError, async_send_wifi
-from .cloud import CloudError, Device, TuyaCloud
+from .cloud import SCENE, CloudError, Device, SignedOutError, TuyaCloud
 from .protocol import SERVICE_A201, SERVICE_FD50, Advertisement, parse_advertisement
-from .scenes import async_repair_scenes, async_test_scenes, device_codes, ids_in, revived, with_id
+from .scenes import async_repair_scenes, async_test_scenes, device_codes, ids_in, marked_removed, with_id
 
 _LOGGER = logging.getLogger(__name__)
 
 CHECK_EVERY = timedelta(seconds=30)
-REFRESH_EVERY = timedelta(hours=6)
+REFRESH_EVERY = timedelta(minutes=30)
 # Long enough that a phone can finish pairing first if someone is doing that.
 SETTLE = 120
 STALE = 90
@@ -40,6 +40,18 @@ RETRY_AFTER = (300, 900, 3600)
 REPAIR_TRIES = 8
 JOIN_TIMEOUT = 240  # the token lasts 300
 LOG_LENGTH = 200
+# To fill in the sign-in form where Home Assistant knows the country.
+COUNTRY_CODES = {"US": "1", "CA": "1", "GB": "44", "DE": "49", "FR": "33", "IT": "39", "ES": "34", "NL": "31"}
+COUNTRY_CODES |= {
+    "AU": "61",
+    "NZ": "64",
+    "BR": "55",
+    "MX": "52",
+    "IN": "91",
+    "CN": "86",
+    "PL": "48",
+    "SE": "46",
+}
 
 
 @dataclass
@@ -61,9 +73,8 @@ class RepairManager:
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Set up without starting."""
         self.hass, self.entry = hass, entry
-        self.settings: dict[str, Any] = {**entry.data, **entry.options}
-        self.cloud = TuyaCloud(hass, self.settings[c.CONF_TUYA_ENTRY])
-        self.status = "watching"
+        self.cloud = TuyaCloud(hass, entry.data.get(c.CONF_ACCOUNT), self._sign_in_ended)
+        self.status = "watching" if self.cloud.signed_in else "signed_out"
         self.detail: str | None = None
         self.waiting: dict[str, Waiting] = {}
         self.saved: dict[str, Any] = {}
@@ -85,6 +96,16 @@ class RepairManager:
     def store(hass: HomeAssistant, entry: ConfigEntry) -> Store[dict[str, Any]]:
         """Where known devices, saved scenes and the log live."""
         return Store(hass, 2, f"{c.DOMAIN}.{entry.entry_id}")
+
+    @property
+    def settings(self) -> dict[str, Any]:
+        """The sign-in, the WiFi details and the owner's choices."""
+        return {**c.DEFAULTS, **self.entry.data}
+
+    @callback
+    def _save_settings(self, **changes: Any) -> None:
+        self.hass.config_entries.async_update_entry(self.entry, data={**self.settings, **changes})
+        self._changed()
 
     @property
     def devices(self) -> dict[str, dict[str, Any]]:
@@ -121,15 +142,13 @@ class RepairManager:
             f"{c.DOMAIN}_{self.entry.entry_id}_{key}",
         )
 
+    @callback
+    def _dismiss(self, key: str) -> None:
+        persistent_notification.async_dismiss(self.hass, f"{c.DOMAIN}_{self.entry.entry_id}_{key}")
+
     async def async_start(self) -> None:
         """Load what was saved and begin watching."""
-        self.saved = await self._store.async_load() or {
-            "devices": {},  # hardware ID: what is known about it
-            "scenes": {},  # scene ID: how it was when all its devices worked
-            "jobs": [],  # scene repairs that aren't finished
-            "allowed": [],  # unknown devices the owner said are theirs
-            "log": [],  # newest first
-        }
+        self.saved = self._nothing_saved() | (await self._store.async_load() or {})
         for uuid in (SERVICE_FD50, SERVICE_A201):
             self.entry.async_on_unload(
                 bluetooth.async_register_callback(
@@ -142,6 +161,95 @@ class RepairManager:
         self.entry.async_on_unload(async_track_time_interval(self.hass, self._check, CHECK_EVERY))
         self.entry.async_on_unload(async_track_time_interval(self.hass, self.async_refresh, REFRESH_EVERY))
         self.entry.async_create_background_task(self.hass, self.async_refresh(), "tuya_repair first look")
+
+    @staticmethod
+    def _nothing_saved() -> dict[str, Any]:
+        return {
+            "devices": {},  # hardware ID: what is known about it
+            "scenes": {},  # scene ID: how it was when all its devices worked
+            "jobs": [],  # scene repairs that aren't finished
+            "allowed": [],  # unknown devices the owner said are theirs
+            "log": [],  # newest first
+        }
+
+    # Signing in and settings
+
+    async def async_sign_in(self, country_code: str, username: str, password: str) -> None:
+        """Sign in to Smart Life. The password is not kept."""
+        if self._lock.locked():
+            raise HomeAssistantError("Another task is running. Try again in a minute.")
+        before = (self.cloud.account or {}).get("username")
+        async with self._lock:
+            try:
+                await self.cloud.sign_in(country_code, username, password, self._server())
+            except CloudError as err:
+                raise HomeAssistantError(f"Sign-in failed: {err}") from err
+            assert self.cloud.account
+            if before not in (None, self.cloud.account["username"]):
+                self._forget()
+            self._save_settings(**{c.CONF_ACCOUNT: self.cloud.account})
+            self._dismiss("signed_out")
+            self._set("watching")
+        await self.async_refresh()
+        if "devices" not in self.refused:
+            await self._check_pairing()
+
+    async def _check_pairing(self) -> None:
+        """Ask for a token that is never used, so a refusal shows before one is needed."""
+        try:
+            home_id = next(iter(await self.cloud.homes()), None)
+            await self.cloud.pairing_token(home_id, None, None)
+        except CloudError as err:
+            self.refused["token"] = f"Adding devices: {err}"
+            self._log(f"Not allowed by Tuya. {self.refused['token']}", ok=False)
+
+    async def async_sign_out(self) -> None:
+        """Forget the sign-in and what was saved for the account."""
+        if self._lock.locked():
+            raise HomeAssistantError("Another task is running. Try again in a minute.")
+        self.cloud.sign_out()
+        self._forget()
+        self._save_settings(**{c.CONF_ACCOUNT: None})
+        self._set("signed_out")
+        await self._store.async_save(self.saved)
+
+    @callback
+    def _forget(self) -> None:
+        self.saved = self._nothing_saved()
+        self.current, self.rules, self.refused, self.checked = {}, [], {}, None
+
+    @callback
+    def _sign_in_ended(self) -> None:
+        """Tuya ended the sign-in."""
+        self._save_settings(**{c.CONF_ACCOUNT: self.cloud.account})
+        self._log("The Smart Life sign-in has ended.", ok=False)
+        self._notify(
+            "signed_out", "The Smart Life sign-in has ended. Sign in again to keep devices repaired."
+        )
+        self._set("signed_out")
+
+    async def async_change_settings(self, changes: dict[str, Any]) -> None:
+        """Save what the owner changed on the page."""
+        self._save_settings(**changes)
+
+    def _tuya_managers(self) -> list[Any]:
+        """The Tuya integration's device managers, if it is in use."""
+        entries = self.hass.config_entries.async_loaded_entries(c.TUYA_DOMAIN)
+        return [m for e in entries if (m := getattr(e.runtime_data, "manager", None))]
+
+    def _tuya_devices(self) -> dict[str, Any]:
+        """Its devices by ID. Tuya tells it about changes at once."""
+        return {i: d for m in self._tuya_managers() for i, d in dict(m.device_map).items()}
+
+    def _server(self) -> str | None:
+        """Which of Tuya's servers holds the account, if the Tuya integration knows."""
+        hosts = {"tuyaus": "us", "ueaz": "us", "tuyaeu": "eu", "weaz": "eu", "tuyacn": "cn", "tuyain": "in"}
+        for manager in self._tuya_managers():
+            url = str(getattr(manager.customer_api, "endpoint", ""))
+            for host, server in hosts.items():
+                if host in url:
+                    return server
+        return None
 
     # What Bluetooth can see
 
@@ -212,19 +320,20 @@ class RepairManager:
     # The regular checks
 
     def _tuya_changed(self) -> bool:
-        """Whether the Tuya integration gained or lost a device, which Tuya tells it at once."""
-        try:
-            ids = frozenset(self.cloud.manager.device_map)
-        except CloudError:
-            return False
+        """Whether the Tuya integration gained or lost a device."""
+        ids = frozenset(self._tuya_devices()) if self._tuya_managers() else None
         before, self._tuya_ids = self._tuya_ids, ids
-        return before is not None and before != ids
+        return before is not None and ids is not None and before != ids
 
     async def _check(self, _now: datetime) -> None:
         if self._lock.locked():
             return
+        known = {key for key, w in self.waiting.items() if w.known}
         self._look()
-        if self._tuya_changed():
+        if not self.cloud.signed_in:
+            return
+        # A device asks to be paired once it has been removed or reset.
+        if self._tuya_changed() or {key for key, w in self.waiting.items() if w.known} - known:
             await self.async_refresh()
         now = time.monotonic()
         if self.saved["jobs"] and now >= self._repair_at:
@@ -235,7 +344,8 @@ class RepairManager:
 
     def _due(self, device: Waiting, now: float) -> bool:
         return (
-            self._may_add(device)
+            self.cloud.signed_in
+            and self._may_add(device)
             and now - device.since >= SETTLE
             and now >= self._not_before.get(device.key, 0)
             and bool(self.settings[c.CONF_SSID])
@@ -243,27 +353,23 @@ class RepairManager:
 
     async def async_refresh(self, _now: datetime | None = None) -> None:
         """Compare the account with what was there before."""
-        if self._lock.locked():
+        if self._lock.locked() or not self.cloud.signed_in:
             return
         async with self._lock:
             self._tuya_changed()  # from here on, any difference is new
-            refused: dict[str, str] = {}
+            refused = {k: v for k, v in self.refused.items() if k == "token"}
             try:
                 await self._compare(refused)
+            except SignedOutError:
+                await self._store.async_save(self.saved)
+                return
             except CloudError as err:
                 refused["devices"] = f"Listing devices: {err}"
             else:
                 self.checked = time.time()
-                try:
-                    # Never used. It shows early if Tuya stops allowing re-adds.
-                    home = next((d.home_id for d in self.current.values()), None)
-                    uuid = next((d.uuid for d in self.current.values()), None)
-                    await self.cloud.pairing_token(home, self.hass.config.time_zone, uuid)
-                except CloudError as err:
-                    refused["token"] = f"Adding devices: {err}"
             for what, reason in refused.items():
                 if self.refused.get(what) != reason:
-                    self._log(f"Not allowed by Tuya. {reason}", ok=False)
+                    self._log(f"Could not check Tuya. {reason}", ok=False)
             self.refused = refused
             await self._store.async_save(self.saved)
         self._changed()
@@ -285,6 +391,8 @@ class RepairManager:
                 self._log(f"{record['name']} was removed from Tuya.", ok=False)
         try:
             self.rules = await self.cloud.scenes()
+        except SignedOutError:
+            raise
         except CloudError as err:
             refused["scenes"] = f"Reading routines: {err}"
         else:
@@ -294,7 +402,7 @@ class RepairManager:
             before = self.saved["scenes"]
             self.saved["scenes"] = {i: r for i, r in before.items() if ids_in(r) & gone}
             for rule in self.rules:
-                self.saved["scenes"].setdefault(rule["id"], revived(rule))
+                self.saved["scenes"].setdefault(rule["id"], rule)
         for device in returned:
             await self._returned(device, ours=False)
         if self.settings[c.CONF_REPAIR_SCENES] and "scenes" not in refused:
@@ -326,7 +434,7 @@ class RepairManager:
             await self._run_jobs()
 
     def _rules_with(self, device_id: str) -> list[dict[str, Any]]:
-        return [revived(rule) for rule in self.rules if device_id in ids_in(rule)]
+        return [rule for rule in self.rules if device_id in ids_in(rule)]
 
     # Putting a device back
 
@@ -341,10 +449,8 @@ class RepairManager:
                     "The device is not in pairing mode. Hold its setup button until the light blinks, "
                     "then try again."
                 )
-            if not self.settings[c.CONF_SSID]:
-                raise HomeAssistantError(
-                    "No WiFi set. Enter it under Settings > Devices & services > Tuya Repair > Configure."
-                )
+            if not self.cloud.signed_in or not self.settings[c.CONF_SSID]:
+                raise HomeAssistantError("Sign in and enter your WiFi details first.")
             if not device.known and key not in self.saved["allowed"]:
                 self.saved["allowed"].append(key)
             if reason := await self._try(device):
@@ -384,7 +490,7 @@ class RepairManager:
         self._not_before[device.key] = time.monotonic() + RETRY_AFTER[min(failures, len(RETRY_AFTER) - 1)]
         text = f"{device.name} could not be added back: {reason}."
         self._log(text, ok=False)
-        self._set("failed", text)
+        self._set("failed" if self.cloud.signed_in else "signed_out", text)
         self._notify(
             device.key,
             f"{text}\n\nHome Assistant will try again while the device is in pairing mode.",
@@ -396,7 +502,8 @@ class RepairManager:
         self._set("pairing", device.name)
         before = {d.id for d in await self.cloud.devices()}
         home_id = device.home_id or self._likely_home() or next(iter(await self.cloud.homes()), None)
-        token = await self.cloud.pairing_token(home_id, self.hass.config.time_zone, device.uuid)
+        token = await self.cloud.pairing_token(home_id, device.uuid, device.info.address)
+        self.refused.pop("token", None)
         method = await async_send_wifi(
             partial(self._connect, device),
             token,
@@ -406,7 +513,7 @@ class RepairManager:
             self.settings[c.CONF_ALLOW_PLAINTEXT],
         )
         self._set("joining", f"{device.name}: WiFi details sent ({method})")
-        joined = await self.cloud.wait_for_device(JOIN_TIMEOUT, device.uuid, before)
+        joined = await self.cloud.wait_for_device(JOIN_TIMEOUT, token, device.uuid, before)
         if device.key in self.saved["allowed"]:
             self.saved["allowed"].remove(device.key)
         self.current[joined.id] = joined
@@ -414,8 +521,8 @@ class RepairManager:
 
     def _likely_home(self) -> str | None:
         """The home whose scenes are missing a device."""
-        broken = (r for r in self.rules if device_codes(r).keys() - self.current.keys())
-        return next((str(r["space_id"]) for r in broken if r.get("space_id")), None)
+        missing = self._missing().keys()
+        return next((r["gid"] for r in self.rules if device_codes(r).keys() & missing), None)
 
     async def _connect(self, device: Waiting, on_disconnect: Callable[[BleakClient], None]) -> BleakClient:
         ble_device = bluetooth.async_ble_device_from_address(self.hass, device.info.address, connectable=True)
@@ -447,10 +554,14 @@ class RepairManager:
 
     def _missing(self) -> dict[str, set[str]]:
         """Devices that scenes use but that aren't on the account, with the functions used."""
+        ours = {i for r in self.devices.values() for i in (r["id"], *r["old_ids"])}
         found: dict[str, set[str]] = {}
         for rule in self.rules:
+            marks = marked_removed(rule)
             for device_id, codes in device_codes(rule).items():
-                if device_id not in self.current:
+                # A device shared by someone else is not on the account, but works.
+                gone = device_id in ours or marks.get(device_id, True)
+                if device_id not in self.current and gone:
                     found.setdefault(device_id, set()).update(codes)
         return found
 
@@ -485,6 +596,8 @@ class RepairManager:
             old_id, new_id = job["old_id"], job["new_id"]
             try:
                 done, problems, again = await async_repair_scenes(self.cloud, job["rules"], old_id, new_id)
+            except SignedOutError:
+                return ["Not signed in to Smart Life."]  # carries on after the next sign-in
             except CloudError as err:
                 done, problems, again = [], [f"Routines could not be read yet: {err}."], job["rules"]
             for rule in job["rules"]:
@@ -494,16 +607,14 @@ class RepairManager:
             if not again or job["tries"] >= REPAIR_TRIES:
                 self.saved["jobs"].remove(job)
             for name in done:
-                self._log(f"Routine “{name}” was repaired with {job['name']}.")
+                self._log(f"Routine {name} was repaired with {job['name']}.")
             for problem in problems:
                 self._log(problem, ok=False)
             if problems:
                 later = "\n\nHome Assistant will try again." if job in self.saved["jobs"] else ""
                 self._notify(f"scenes_{new_id}", "\n".join(f"- {p}" for p in problems) + later)
             elif job["tries"] > 1:
-                persistent_notification.async_dismiss(
-                    self.hass, f"{c.DOMAIN}_{self.entry.entry_id}_scenes_{new_id}"
-                )
+                self._dismiss(f"scenes_{new_id}")
             all_problems += problems
         tries = max((job["tries"] for job in self.saved["jobs"]), default=1)
         self._repair_at = time.monotonic() + RETRY_AFTER[min(tries, len(RETRY_AFTER)) - 1]
@@ -544,15 +655,15 @@ class RepairManager:
 
     def _online(self, device: Device) -> bool:
         """The Tuya integration hears about this at once, so its word is fresher."""
-        try:
-            return bool(self.cloud.manager.device_map[device.id].online)
-        except (AttributeError, CloudError, KeyError):
-            return device.online
+        live = self._tuya_devices().get(device.id)
+        return device.online if live is None else bool(live.online)
 
     @callback
     def state(self) -> dict[str, Any]:
         """Everything the page shows."""
-        excluded = self.settings.get(c.CONF_EXCLUDED, [])
+        settings = self.settings
+        excluded = settings[c.CONF_EXCLUDED]
+        account = settings[c.CONF_ACCOUNT] or {}
         devices = []
         states: dict[str, tuple[str, str]] = {}  # Tuya ID: name, state
         for key, record in self.devices.items():
@@ -587,20 +698,26 @@ class RepairManager:
             "detail": self.detail,
             "checked": self.checked,
             "refused": list(self.refused.values()),
-            "wifi": self.settings[c.CONF_SSID],
+            "signed_in": self.cloud.signed_in,
+            "username": account.get("username", ""),
+            "country_code": account.get("country_code")
+            or COUNTRY_CODES.get(self.hass.config.country or "", ""),
+            "settings": {
+                key: settings[key] for key in (c.CONF_SSID, c.CONF_REPAIR_SCENES, c.CONF_ALLOW_PLAINTEXT)
+            },
             "devices": sorted(devices, key=lambda d: (order.index(d["state"]), d["name"].casefold())),
             "nearby": [{"key": w.key, "signal": w.info.rssi} for w in self.waiting.values() if not w.known],
             "routines": [
                 {
                     "id": rule["id"],
                     "name": rule.get("name") or "Unnamed",
-                    "type": rule.get("type"),
-                    "status": rule.get("status"),
+                    "type": "scene" if rule["ruleGenre"] == SCENE else "automation",
+                    "status": "enable" if rule.get("enabled") else "disable",
                     "devices": [
                         {
                             "id": device_id,
-                            "name": states.get(device_id, ("Unknown device", ""))[0],
-                            "state": states.get(device_id, ("", "removed"))[1],
+                            "name": states.get(device_id, ("Shared device", ""))[0],
+                            "state": states.get(device_id, ("", "shared"))[1],
                             "fits": [
                                 {"id": d.id, "name": d.name}
                                 for d in by_name

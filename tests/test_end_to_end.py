@@ -4,22 +4,25 @@ Only the far ends are stand-ins: Tuya's servers, and the radio. The feeder is
 Tuya's own device code.
 """
 
+import base64
+import hashlib
 import json
 import time
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import aiohttp
 import pytest
 from bleak.exc import BleakError
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+from tuya_mobile import PurePythonTuyaSigner, TuyaMobileApp, get_mobile_app_profile
+from tuya_mobile.client import canonical_string
 from tuya_sharing import CustomerDevice
 
-try:
-    from tuya_sharing.exceptions import ApiRequestException
-except ImportError:  # Home Assistant 2026.2's version returns refusals
-    ApiRequestException = None
-
-from custom_components.tuya_repair import ble
+from custom_components.tuya_repair import ble, cloud
 from custom_components.tuya_repair import const as c
 from custom_components.tuya_repair import manager as m
 from custom_components.tuya_repair import protocol as p
@@ -30,17 +33,21 @@ from .fw import AUTH, PID, UUID, Firmware, cloud_keys
 
 OLD, NEW, LAMP = "oldfeederid0000000001", "newfeederid0000000002", "lampid00000000000003"
 NAMES = {OLD: "Feeder", NEW: "Feeder", LAMP: "Lamp"}
-CODES = {OLD: "manual_feed", NEW: "manual_feed", LAMP: "switch_led"}
+DPS = {OLD: "3", NEW: "3", LAMP: "20"}
+LAMP_UUID = "lampuuid12345678"
+KEY = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+APP = get_mobile_app_profile(TuyaMobileApp.SMART_LIFE)
+SIGNER = PurePythonTuyaSigner(APP.app_id, APP.app_secret, APP.cert_sha256_hex, APP.app_key, APP.package)
 
 
-def scene(rule_id, name, *devices, status="enable", kind="automation"):
+def scene(rule_id, name, *devices, enabled=True, genre=2):
     return {
-        "id": rule_id, "name": name, "space_id": "77", "type": kind, "decision_expr": "and", "status": status,
-        "conditions": [] if kind == "scene" else [
-            {"code": 1, "entity_id": "timer", "entity_type": "timer", "expr": {"time": "08:00"}}],
+        "id": rule_id, "name": name, "ruleGenre": genre, "enabled": enabled, "matchType": 1, "coverIcon": "x",
+        "conditions": [] if genre == 1 else [
+            {"id": "c1", "entityId": "timer", "entityType": 6, "entitySubIds": "timer", "expr": {"time": "08:00"}}],
         "actions": [
-            {"entity_id": d, "action_executor": "device_issue",
-             "executor_property": {"function_code": CODES.get(d, "manual_feed"), "function_value": 2}} for d in devices
+            {"id": f"a{n}", "entityId": d, "actionExecutor": "dpIssue", "devDelMark": False,
+             "executorProperty": {DPS.get(d, "3"): 2}} for n, d in enumerate(devices)
         ],
     }
 
@@ -49,130 +56,177 @@ def copy(value):
     return json.loads(json.dumps(value))
 
 
+def essence(rules, new_id=OLD):
+    """Scenes without the numbers Tuya gives their parts, and with one ID for the feeder."""
+    rules = json.loads(json.dumps(rules).replace(new_id, OLD))
+    for rule in rules.values():
+        for item in rule["conditions"] + rule["actions"]:
+            item.pop("id", None)
+            item.pop("devDelMark", None)
+    return rules
+
+
+class Refusal(Exception):
+    pass
+
+
 class TuyaServers:
-    """Tuya's side, reached through the Tuya integration's client."""
+    """Tuya's side of the Smart Life app. Checks signatures and encryption as Tuya does."""
 
     def __init__(self):
-        self.token_info = SimpleNamespace(uid="user1")
+        self.password = "hunter 2"
+        self.sid = None
+        self.down = False
         self.keys = True  # whether the feeder accepts the encrypted method
-        self.m_path = True  # which path style is accepted
-        self.refuse = set()  # "paring", "cloud"
+        self.old_versions = False
+        self.token_list = True
+        self.refuse = set()  # parts of request names
         self.blips = 0
         self.fail_scene_writes = 0
-        self.break_scenes = "inactive"
+        self.save_switches_off = False
+        self.break_scenes = "marked"
         self.devices = {OLD: 0, LAMP: 0}  # ID: when it joined
         self.offline = set()
         self.return_id = NEW
-        self.tokens, self.homes_asked = set(), []
-        self.puts = []
+        self.tokens, self.used = [], {}
+        self.asked, self.urls = [], set()
         self.created = []
         self.scenes = {
             r["id"]: r for r in (scene("s1", "Breakfast", OLD), scene("s2", "Lights", LAMP), scene("s3", "Dinner", OLD, LAMP))
         }
 
     def uuid(self, device_id):
-        return "lampuuid12345678" if device_id == LAMP else UUID
+        return LAMP_UUID if device_id == LAMP else UUID
 
     def remove(self, device_id=OLD):
-        """Scenes stay. They name the old device and are inactive or not, or lose its parts."""
+        """Scenes stay and name the old device, marked or not, on or off, or lose its parts."""
         del self.devices[device_id]
         for rule in self.scenes.values():
-            if device_id in [i["entity_id"] for i in rule["conditions"] + rule["actions"]]:
-                if self.break_scenes != "still on":
-                    rule["status"] = "inactive"
+            if device_id not in [i["entityId"] for i in rule["conditions"] + rule["actions"]]:
+                continue
+            if self.break_scenes == "switched off" and rule["ruleGenre"] == 2:
+                rule["enabled"] = False
+            for key in ("conditions", "actions"):
                 if self.break_scenes == "stripped":
-                    for key in ("conditions", "actions"):
-                        rule[key] = [i for i in rule[key] if i["entity_id"] != device_id]
+                    rule[key] = [i for i in rule[key] if i["entityId"] != device_id]
+                for item in rule[key]:
+                    if item["entityId"] == device_id:
+                        item["devDelMark"] = True
 
     def activate(self, value):
         """The feeder reached WiFi and presented its token."""
         assert value in self.tokens
         self.devices[self.return_id] = time.time()
+        self.used[value[2:10]] = self.return_id
 
-    def _answer(self, method, path, params, body):
-        if path == "/v1.0/m/life/users/homes":
-            return [{"ownerId": 77, "name": "Home"}]
-        if path == "/v1.0/m/life/ha/home/devices":
-            assert params == {"homeId": "77"}
+    @asynccontextmanager
+    async def post(self, url, data, timeout):
+        if self.down:
+            raise aiohttp.ClientConnectionError
+        self.urls.add(url)
+        form = dict(data)
+        assert form.pop("sign") == SIGNER.sign(canonical_string(form))
+        signed_in = "sid" in form
+        key = SIGNER.derive_key(form["requestId"], "ecode1" if signed_in else None)
+        raw = base64.b64decode(form["postData"])
+        body = json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], None))
+        self.asked.append(form["a"])
+        try:
+            if signed_in and form["sid"] != self.sid:
+                raise Refusal("USER_SESSION_INVALID")
+            answer = {"success": True, "result": self.answer(form["a"], form["v"], body, form.get("gid"))}
+            nonce = b"0" * 12
+            sealed = base64.b64encode(nonce + AESGCM(key).encrypt(nonce, json.dumps(answer).encode(), None)).decode()
+            answer = {"result": sealed}
+        except Refusal as err:
+            answer = {"success": False, "errorCode": str(err), "errorMsg": "nope"}
+
+        async def as_json(content_type):
+            return answer
+
+        yield SimpleNamespace(json=as_json)
+
+    def answer(self, action, version, body, gid):
+        if [r for r in self.refuse if r in action]:
+            raise Refusal("PERMISSION_DENIED")
+        newer = {"m.scene.rule.simple.query", "m.scene.rule.detail", "m.thing.device.auth.key.get"}
+        if self.old_versions and (action in newer or (action.endswith("token.create") and version == "2.0")):
+            raise Refusal("API_OR_API_VERSION_WRONG")
+        if action == "thing.m.user.username.token.get":
+            numbers = KEY.public_key().public_numbers()
+            return {"publicKey": str(numbers.n), "exponent": str(numbers.e), "token": "login1"}
+        if action == "thing.m.user.email.password.login":
+            given = KEY.decrypt(bytes.fromhex(body["passwd"]), padding.PKCS1v15()).decode()
+            if given != hashlib.md5(self.password.encode()).hexdigest():
+                raise Refusal("USER_PASSWD_WRONG")
+            assert (body["countryCode"], body["token"]) == ("1", "login1")
+            self.sid = f"sid{len(self.asked)}"
+            return {"sid": self.sid, "ecode": "ecode1", "uid": "user1", "domain": {"mobileApiUrl": "https://a1.tuyaus.com"}}
+        assert self.sid, action
+        if action == "m.life.home.space.list":
+            return [{"gid": 77, "name": "Home"}]
+        assert gid == "77" or action == "thing.m.device.list.token", action
+        if action == "m.life.my.group.device.list":
             if self.blips:
                 self.blips -= 1
-                return 500
+                raise Refusal("BUSY")
             return [
-                {"id": i, "uuid": self.uuid(i), "name": NAMES.get(i, "Feeder"), "product_id": "lamp" if i == LAMP else PID,
-                 "active_time": t, "online": i not in self.offline, "status": [{"code": CODES.get(i, "manual_feed"), "value": 1}]}
+                {"devId": i, "uuid": self.uuid(i), "name": NAMES.get(i, "Feeder"), "productId": "lamp" if i == LAMP else PID,
+                 "activeTime": t, "isOnline": i not in self.offline, "dataPointInfo": {"dps": {DPS.get(i, "3"): 1}}}
                 for i, t in self.devices.items()
             ]
-        if ("/m/" in path) != self.m_path or [r for r in self.refuse if r in path]:
-            return 1108
-        path = path.replace("/m/", "/")
-        if path == "/v1.0/device/paring/token":
-            assert body["uid"] == "user1"
-            self.homes_asked.append(body["home_id"])
-            token = f"tok{len(self.homes_asked):05d}"
-            self.tokens.add(f"AZ{token}s3cr")
-            answer = {"region": "AZ", "token": token, "secret": "s3cr", "expire_time": 300}
-            if body["paring_type"] == "BLE":
-                key, rnd = cloud_keys(p.compress_uuid(body["extension"]["uuid"]), AUTH if self.keys else "x" * 32)
-                answer["extension"] = {"encrypt_key": key.hex(), "random": rnd.hex()}
-            return answer
-        base = "/v2.0/cloud/scene/rule"
-        assert path.startswith(base), path
-        if method in ("PUT", "POST") and self.fail_scene_writes:
-            self.fail_scene_writes -= 1
-            return 500
-        if path == base and method == "GET":
-            assert params["space_id"] == "77"
-            rules = [r for r in self.scenes.values() if r["type"] == params["type"]]
-            page = params["page_no"] - 1  # one per page, to exercise paging
-            return {"list": [{k: r[k] for k in ("id", "name", "status", "type")} for r in rules[page : page + 1]],
-                    "has_more": page + 1 < len(rules)}
-        if path == base and method == "DELETE":
-            del self.scenes[params["ids"]]
+        if action == "thing.m.device.token.create":
+            assert body["timeZone"][0] in "+-" and body["timeZone"][3] == ":"
+            token = f"tok{len(self.tokens):05d}"
+            self.tokens.append(f"AZ{token}s3cr")
+            return {"token": token, "secret": "s3cr"}
+        if action == "thing.m.device.list.token":
+            if not self.token_list:
+                raise Refusal("API_OR_API_VERSION_WRONG")
+            joined = self.used.get(body["token"])
+            return {"successDevices": [{"id": joined}] if joined else [], "errorDevices": []}
+        if action.endswith("device.auth.key.get"):
+            assert body["mac"]
+            key, rnd = cloud_keys(p.compress_uuid(body["uuid"]), AUTH if self.keys else "x" * 32)
+            return {"encryptedAuthKey": key.hex(), "random": rnd.hex()}
+        if action in ("m.scene.rule.simple.query", "thing.m.linkage.rule.query"):
+            return [{k: r[k] for k in ("id", "name", "ruleGenre", "enabled")} for r in self.scenes.values()]
+        if action == "m.scene.rule.detail":
+            query = json.loads(body["ruleDetailQuery"])
+            assert query["gid"] == 77 and query["ruleGenre"] == self.scenes[query["ruleId"]]["ruleGenre"]
+            return copy(self.scenes[query["ruleId"]])
+        if action == "thing.m.linkage.rule.detail.find":
+            return copy(self.scenes[body["ruleId"]])
+        if action == "m.scene.rule.save":
+            return self.save(json.loads(body["ruleExpr"]))
+        if action in ("thing.m.linkage.rule.enable", "thing.m.linkage.rule.disable"):
+            self.scenes[body["ruleId"]]["enabled"] = action.endswith("enable")
             return True
-        if path == f"{base}/state":
-            assert self.scenes[body["ids"]]["type"] == "automation"
-            self.scenes[body["ids"]]["status"] = "enable" if body["is_enable"] else "disable"
-            return True
-        if method == "GET":
-            return copy(self.scenes[path.rsplit("/", 1)[1]])
-        for item in body.get("conditions", []) + body["actions"]:
-            assert item["entity_id"] in {*self.devices, "timer"}, item
-        if method == "POST":
-            rule_id = f"new{len(self.created) + 1}"
-            self.created.append(rule_id)
-            self.scenes[rule_id] = {"conditions": [], **copy(body), "id": rule_id, "status": "enable"}
-            return {"id": rule_id}
-        rule_id = path.rsplit("/", 1)[1]
-        self.puts.append(rule_id)
-        self.scenes[rule_id] = {**self.scenes[rule_id], **copy(body)}
-        if body["type"] == "scene":
-            self.scenes[rule_id]["status"] = "enable"
+        assert action == "thing.m.linkage.rule.remove", action
+        del self.scenes[body["ruleId"]]
         return True
 
-    def _send(self, method, path, params, body):
-        result = self._answer(method, path, params or {}, body)
-        if type(result) is not int:
-            return {"success": True, "result": result}
-        if ApiRequestException:
-            raise ApiRequestException(error_code=str(result), error_message="nope")
-        return {"success": False, "code": result, "msg": "nope"}
-
-    def get(self, path, params=None):
-        return self._send("GET", path, params, None)
-
-    def delete(self, path, params=None):
-        return self._send("DELETE", path, params, None)
-
-    def post(self, path, params=None, body=None):
-        return self._send("POST", path, params, body)
-
-    def put(self, path, body=None):
-        return self._send("PUT", path, None, body)
+    def save(self, rule):
+        if self.fail_scene_writes:
+            self.fail_scene_writes -= 1
+            raise Refusal("BUSY")
+        assert rule["actions"]
+        for item in rule["conditions"] + rule["actions"]:
+            assert item["entityId"] in {*self.devices, "timer"}, item
+            assert not item.get("devDelMark"), item
+            item.setdefault("id", "fresh")
+        if "id" not in rule:
+            rule["id"] = f"new{len(self.created) + 1}"
+            self.created.append(rule["id"])
+        self.scenes[rule["id"]] = {**self.scenes.get(rule["id"], {}), **rule}
+        if self.save_switches_off:
+            self.scenes[rule["id"]]["enabled"] = False
+        return {"ruleId": rule["id"], "name": rule["name"], "ruleGenre": rule["ruleGenre"]}
 
     def feeds(self, device_id):
         """Which enabled scenes use a device, by name."""
-        return sorted(r["name"] for r in self.scenes.values() if r["status"] == "enable"
-                      and device_id in [a["entity_id"] for a in r["actions"]])
+        return sorted(r["name"] for r in self.scenes.values()
+                      if r["enabled"] and device_id in [a["entityId"] for a in r["actions"]])
 
 
 class Radio:
@@ -237,7 +291,7 @@ async def world(hass, hass_ws_client):
         manager.device_map = {i: tuya_device(servers, i) for i in servers.devices}
         manager.query_scenes.return_value = []
         manager.mq = MagicMock()
-        manager.customer_api = servers
+        manager.customer_api.endpoint = "https://apigw.tuyaus.com"
         return manager
 
     tuya = MockConfigEntry(
@@ -258,6 +312,7 @@ async def world(hass, hass_ws_client):
         patch.object(m, "establish_connection", radio.connect),
         patch.object(ble, "REPLY_TIMEOUT", 0.2),
         patch.object(ble, "HOLD_TIME", 0.2),
+        patch.object(cloud, "async_get_clientsession", return_value=servers),
         patch.object(m, "SETTLE", 0),
         patch.object(m, "RETRY_AFTER", (0,)),
         patch.object(sc, "VERIFY_DELAY", 0),
@@ -271,14 +326,21 @@ async def world(hass, hass_ws_client):
             await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def add_entry(w, **options):
-    flows = w.hass.config_entries.flow
-    result = await flows.async_init(c.DOMAIN, context={"source": "user"})
-    if result.get("step_id") == "wifi":
-        result = await flows.async_configure(result["flow_id"], {"ssid": "Home", "wifi_password": "pass word"})
-        if options:
-            w.hass.config_entries.async_update_entry(result["result"], options=options)
+WIFI = {"ssid": "Home", "wifi_password": "pass word"}
+SIGN_IN = {"country_code": "+1", "username": "me@example.com", "password": "hunter 2"}
+
+
+async def install(w):
+    result = await w.hass.config_entries.flow.async_init(c.DOMAIN, context={"source": "user"})
     await w.hass.async_block_till_done(wait_background_tasks=True)
+    return result
+
+
+async def add_entry(w, **settings):
+    """Install, then sign in and enter the WiFi details on the page."""
+    result = await install(w)
+    assert (await act(w, "sign_in", **SIGN_IN))["success"]
+    assert (await act(w, "settings", settings={**WIFI, **settings}))["success"]
     return result
 
 
@@ -320,7 +382,7 @@ def notes(hass):
 
 @pytest.mark.parametrize("new_id", [NEW, OLD])
 @pytest.mark.parametrize("keys", [True, False], ids=["encrypted", "plaintext"])
-@pytest.mark.parametrize("broken", ["inactive", "still on", "stripped"])
+@pytest.mark.parametrize("broken", ["marked", "switched off", "stripped"])
 async def test_removed_device_comes_back_by_itself(world, broken, keys, new_id):
     w = world
     w.servers.return_id, w.servers.keys, w.servers.break_scenes = new_id, keys, broken
@@ -333,10 +395,9 @@ async def test_removed_device_comes_back_by_itself(world, broken, keys, new_id):
 
     assert w.radio.connections == (1 if keys else 2)
     # Every scene is as it was, apart from the device's ID.
-    assert json.loads(json.dumps(w.servers.scenes).replace(new_id, OLD)) == before
+    assert essence(w.servers.scenes, new_id) == essence(before)
     expected = ["Feeder was added back to Tuya.", "Feeder was removed from Tuya."]
-    if (broken, new_id) != ("still on", OLD):
-        expected = ["Routine “Breakfast” was repaired with Feeder.", "Routine “Dinner” was repaired with Feeder.", *expected]
+    expected += [f"Routine “{name}” was repaired with Feeder." for name in ("Breakfast", "Dinner")]
     assert sorted(log(w)) == sorted(expected)
     assert {d["state"] for d in manager_of(w).state()["devices"]} == {"online"}
     assert w.hass.states.get("sensor.tuya_repair_status").state == "watching"
@@ -355,7 +416,7 @@ async def test_can_happen_twice(world):
     assert w.servers.feeds(third) == ["Breakfast", "Dinner"]
 
 
-@pytest.mark.parametrize("break_scenes", ["inactive", "still on"])
+@pytest.mark.parametrize("break_scenes", ["marked", "switched off"])
 async def test_device_removed_before_setup(world, break_scenes):
     """Only scenes still name it. The owner confirms once, and the rest follows."""
     w = world
@@ -373,8 +434,12 @@ async def test_device_removed_before_setup(world, break_scenes):
     nearby = manager_of(w).state()["nearby"]
     assert nearby == [{"key": UUID, "signal": -50}]
     await act(w, "readd", key=nearby[0]["key"])
-    assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
     assert manager_of(w).state()["nearby"] == []
+    if break_scenes == "marked":
+        assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+    else:  # nobody knows whether the owner or Tuya switched them off
+        assert w.servers.scenes["s1"]["actions"][0]["entityId"] == NEW and w.servers.feeds(NEW) == []
+        assert "Routine “Breakfast” (switched off) was repaired with Feeder." in log(w)
 
 
 async def act(w, action, **data):
@@ -428,15 +493,36 @@ async def test_page_is_for_admins(world, hass_read_only_access_token):
 async def test_other_kinds_of_routine(world):
     w = world
     rules = w.servers.scenes
-    rules["s1"]["status"] = "disable"
-    rules["tap"] = scene("tap", "Snack", OLD, kind="scene")
+    rules["s1"]["enabled"] = False
+    rules["tap"] = scene("tap", "Snack", OLD, genre=1)
     rules["low"] = scene("low", "Food low", LAMP)
-    rules["low"]["conditions"] = [{"code": 1, "entity_id": OLD, "entity_type": "device_report", "expr": {"status_code": "x"}}]
+    rules["low"]["conditions"] = [
+        {"id": "c", "entityId": OLD, "entityType": 1, "entitySubIds": "3", "expr": [["$dp3", "==", True]]}]
     before = copy(rules)
     await add_entry(w)
     await remove(w)
     await reset_and_wait(w)
-    assert json.loads(json.dumps(rules).replace(NEW, OLD)) == before
+    assert essence(rules, NEW) == essence(before)
+
+
+async def test_routine_stays_on_when_saving_switches_it_off(world):
+    w = world
+    w.servers.save_switches_off = True
+    await add_entry(w)
+    await remove(w)
+    await reset_and_wait(w)
+    assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+
+
+async def test_incomplete_routine_is_never_saved(world):
+    w = world
+    await add_entry(w)
+    await remove(w)
+    del w.servers.scenes["s1"]["actions"]
+    with pytest.raises(cloud.CloudError, match="whole routine"):
+        await manager_of(w).cloud.scene({"id": "s1", "gid": "77", "ruleGenre": 2})
+    with pytest.raises(cloud.CloudError, match="no actions"):
+        await manager_of(w).cloud.save_scene({"id": "s1", "gid": "77", "actions": []})
 
 
 @pytest.mark.parametrize("stripped", [False, True])
@@ -466,7 +552,7 @@ async def test_unfinished_routines_are_tried_again(world):
 
 
 @pytest.mark.parametrize("new_id", [NEW, OLD])
-@pytest.mark.parametrize("broken", ["inactive", "stripped"])
+@pytest.mark.parametrize("broken", ["marked", "stripped"])
 async def test_routines_are_repaired_after_a_phone_re_add(world, broken, new_id):
     w = world
     w.servers.break_scenes = broken
@@ -503,19 +589,11 @@ async def test_routine_test_leaves_nothing_behind(world):
 
 async def test_excluded_device_is_left_alone_until_asked(world):
     w = world
-    await add_entry(w)
-    entry = w.hass.config_entries.async_entries(c.DOMAIN)[0]
-    flow = await w.hass.config_entries.options.async_init(entry.entry_id)
-    shown = flow["data_schema"]({"ssid": "Home"})
-    assert sorted(shown["devices"]) == sorted([UUID, w.servers.uuid(LAMP)])
-    await w.hass.config_entries.options.async_configure(
-        flow["flow_id"],
-        {"devices": [w.servers.uuid(LAMP)], "ssid": "Home", "wifi_password": "pass word", "repair_scenes": True, "allow_plaintext": True},
-    )
-    await w.hass.async_block_till_done(wait_background_tasks=True)
+    await add_entry(w, excluded=[UUID])
     await remove(w)
     await reset_and_wait(w)
     assert w.radio.connections == 0
+    assert [d["automatic"] for d in manager_of(w).state()["devices"]] == [False, True]
     assert (await act(w, "readd", key=UUID))["success"]
     assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
 
@@ -548,6 +626,7 @@ async def test_one_bad_reply_while_joining_is_survived(world):
     def activate_then_blip(value):
         activate(value)
         w.servers.blips = 1
+        w.servers.token_list = False
 
     with patch.object(w.servers, "activate", activate_then_blip), patch.object(m, "JOIN_TIMEOUT", 10):
         await reset_and_wait(w)
@@ -564,33 +643,81 @@ async def test_no_plaintext_when_turned_off(world):
     assert any("could not be added back" in n for n in notes(w.hass))
 
 
-@pytest.mark.parametrize("m_path", [True, False])
-async def test_either_path_style_works(world, m_path):
+async def test_older_requests_are_used_when_newer_ones_are_refused(world):
     w = world
-    w.servers.m_path = m_path
+    w.servers.old_versions = True
+    w.servers.token_list = False
     await add_entry(w)
     await remove(w)
     await reset_and_wait(w)
     assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
 
 
-@pytest.mark.parametrize("refuse", [{"paring"}, {"cloud"}, {"paring", "cloud"}])
+@pytest.mark.parametrize("refuse", ["token.create", "rule"])
 async def test_refusal_is_shown_and_devices_still_listed(world, refuse):
     w = world
-    w.servers.refuse = refuse
-    flows = w.hass.config_entries.flow
-    result = await flows.async_init(c.DOMAIN, context={"source": "user"})
-    assert result["step_id"] == "refused"
-    reason = result["description_placeholders"]["reason"]
-    assert ("Adding devices: nope (code 1108)" in reason) == ("paring" in refuse)
-    assert ("Reading routines: nope (code 1108)" in reason) == ("cloud" in refuse)
-    result = await flows.async_configure(result["flow_id"], {})
-    if "paring" not in refuse:
-        result = await flows.async_configure(result["flow_id"], {"ssid": "Home", "wifi_password": "pass word"})
-    assert result["type"] == "create_entry"
-    await w.hass.async_block_till_done(wait_background_tasks=True)
+    w.servers.refuse = {refuse}
+    await add_entry(w)
     state = manager_of(w).state()
-    assert len(state["devices"]) == 2 and len(state["refused"]) == len(refuse)
+    what = {"token.create": "Adding devices", "rule": "Reading routines"}[refuse]
+    assert state["refused"] == [f"{what}: nope (code PERMISSION_DENIED)"]
+    assert len(state["devices"]) == 2
+
+
+async def test_installing_asks_nothing(world):
+    w = world
+    w.hass.config.country = "US"
+    result = await install(w)
+    assert result["type"] == "create_entry"
+    state = manager_of(w).state()
+    assert (state["signed_in"], state["country_code"], state["settings"]["ssid"]) == (False, "1", "")
+    await tick(w)
+    assert w.servers.asked == [] and w.hass.states.get("sensor.tuya_repair_status").state == "signed_out"
+    again = await w.hass.config_entries.flow.async_init(c.DOMAIN, context={"source": "user"})
+    assert again["reason"] == "single_instance_allowed"
+
+
+async def test_sign_in_problems_are_explained(world):
+    w = world
+    await install(w)
+    result = await act(w, "sign_in", **{**SIGN_IN, "password": "wrong"})
+    assert result["error"]["message"] == "Sign-in failed: nope (code USER_PASSWD_WRONG)"
+    w.servers.down = True
+    assert "could not reach Tuya" in (await act(w, "sign_in", **SIGN_IN))["error"]["message"]
+    assert not manager_of(w).state()["signed_in"]
+    w.servers.down = False
+    assert (await act(w, "sign_in", **SIGN_IN))["success"]
+    entry = w.hass.config_entries.async_entries(c.DOMAIN)[0]
+    assert "hunter" not in json.dumps(dict(entry.data)) and w.servers.urls == {"https://a1.tuyaus.com/api.json"}
+
+
+async def test_ended_sign_in_is_reported_and_work_carries_on_after(world):
+    w = world
+    await add_entry(w)
+    await remove(w)
+    w.servers.sid = "another"
+    await reset_and_wait(w)
+    assert w.radio.connections == 0
+    assert w.hass.states.get("sensor.tuya_repair_status").state == "signed_out"
+    assert any("Sign in again" in n for n in notes(w.hass))
+    asked = len(w.servers.asked)
+    await tick(w, 2)
+    assert len(w.servers.asked) == asked
+    state = manager_of(w).state()
+    assert (state["signed_in"], state["username"]) == (False, "me@example.com")
+    assert (await act(w, "sign_in", **SIGN_IN))["success"]
+    await tick(w, 2)
+    assert w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+
+
+async def test_sign_out_forgets_the_account(world):
+    w = world
+    await add_entry(w)
+    assert (await act(w, "sign_out"))["success"]
+    state = manager_of(w).state()
+    assert not state["signed_in"] and state["devices"] == [] and state["routines"] == []
+    entry = w.hass.config_entries.async_entries(c.DOMAIN)[0]
+    assert entry.data["account"] is None and entry.data["ssid"] == "Home"
 
 
 async def test_report_has_scenes_but_no_secrets(world):
@@ -599,18 +726,22 @@ async def test_report_has_scenes_but_no_secrets(world):
     await remove(w)
     entry = w.hass.config_entries.async_entries(c.DOMAIN)[0]
     text = json.dumps(await async_get_config_entry_diagnostics(w.hass, entry))
-    assert '"inactive"' in text
-    assert not [x for x in ("pass word", '"Home"', UUID, "user1") if x in text]
+    assert '"devDelMark": true' in text
+    secrets = ("pass word", '"Home"', "user1", "me@example.com", "ecode1", w.servers.sid)
+    assert not [x for x in secrets if x in text]
 
 
-async def test_single_device_setup_is_migrated(world):
+@pytest.mark.parametrize("version", [1, 2])
+async def test_earlier_versions_keep_their_settings(world, version):
     w = world
-    old = MockConfigEntry(domain=c.DOMAIN, version=1, unique_id=UUID, data={
-        "tuya_entry": w.tuya.entry_id, "style": "m/", "uid": "user1", "tuya_id": OLD, "uuid": UUID, "ssid": "Home",
-        "wifi_password": "pass word", "auto": True, "repair_scenes": True, "allow_plaintext": False})
+    data = {"tuya_entry": w.tuya.entry_id, **WIFI, "repair_scenes": True, "allow_plaintext": False}
+    if version == 1:
+        data |= {"style": "m/", "uid": "user1", "tuya_id": OLD, "uuid": UUID, "auto": True}
+    old = MockConfigEntry(domain=c.DOMAIN, version=version, unique_id="x", data=data, options={"excluded": ["a"]})
     old.add_to_hass(w.hass)
     assert await w.hass.config_entries.async_setup(old.entry_id)
     await w.hass.async_block_till_done(wait_background_tasks=True)
-    assert old.version == 2 and old.data == {
-        "tuya_entry": w.tuya.entry_id, "ssid": "Home", "wifi_password": "pass word", "repair_scenes": True, "allow_plaintext": False}
+    assert old.version == 3 and old.data == {
+        "account": None, **WIFI, "repair_scenes": True, "allow_plaintext": False, "excluded": ["a"]}
+    assert (await act(w, "sign_in", **SIGN_IN))["success"]
     assert len(manager_of(w).devices) == 2

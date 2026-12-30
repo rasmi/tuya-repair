@@ -21,7 +21,7 @@ class ReaddStatus(RepairEntity, SensorEntity):
     """Current step."""
 
     _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = ["watching", "ready_to_pair", "pairing", "joining", "repairing", "failed"]
+    _attr_options = ["signed_out", "watching", "ready_to_pair", "pairing", "joining", "repairing", "failed"]
 
     @property
     def native_value(self) -> str:

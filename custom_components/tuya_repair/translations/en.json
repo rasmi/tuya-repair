@@ -1,23 +1,11 @@
 {
   "title": "Tuya Repair",
   "config": {
-    "step": {
-      "wifi": {
-        "title": "WiFi for your Tuya devices",
-        "description": "Sent to removed devices over Bluetooth so they can reconnect.",
-        "data": {
-          "ssid": "WiFi name (2.4 GHz)",
-          "wifi_password": "WiFi password"
-        }
-      },
-      "refused": {
-        "title": "Not allowed by Tuya",
-        "description": "{reason}\n\nTuya Repair can still show your devices."
-      }
+    "create_entry": {
+      "default": "Open Tuya Repair in the sidebar to sign in."
     },
     "abort": {
-      "already_configured": "Tuya Repair is already set up.",
-      "no_tuya": "Set up the Tuya integration first."
+      "single_instance_allowed": "Tuya Repair is already installed."
     }
   },
   "entity": {
@@ -30,6 +18,7 @@
       "status": {
         "name": "Status",
         "state": {
+          "signed_out": "Not signed in",
           "watching": "Watching",
           "ready_to_pair": "Device in pairing mode",
           "pairing": "Pairing over Bluetooth",
@@ -47,24 +36,6 @@
           "asking_to_be_paired": {
             "name": "In pairing mode"
           }
-        }
-      }
-    }
-  },
-  "options": {
-    "step": {
-      "init": {
-        "title": "Tuya Repair settings",
-        "data": {
-          "devices": "Add back automatically",
-          "ssid": "WiFi name (2.4 GHz)",
-          "wifi_password": "WiFi password",
-          "repair_scenes": "Repair routines",
-          "allow_plaintext": "Allow unencrypted Bluetooth setup"
-        },
-        "data_description": {
-          "devices": "New devices are included.",
-          "allow_plaintext": "Sends the WiFi password unencrypted to devices that don't support encrypted setup."
         }
       }
     }

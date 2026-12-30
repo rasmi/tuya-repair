@@ -11,7 +11,7 @@ from . import RepairConfigEntry
 from . import const as c
 from .cloud import CloudError
 
-SECRET = {c.CONF_SSID, c.CONF_WIFI_PASSWORD, c.CONF_EXCLUDED}
+SECRET = {c.CONF_ACCOUNT, c.CONF_SSID, c.CONF_WIFI_PASSWORD, c.CONF_EXCLUDED}
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: RepairConfigEntry) -> dict[str, Any]:
