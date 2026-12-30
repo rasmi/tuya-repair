@@ -323,6 +323,7 @@ async def world(hass, hass_ws_client):
         patch.object(cloud, "async_get_clientsession", return_value=servers),
         patch.object(m, "SETTLE", 0),
         patch.object(m, "RETRY_AFTER", (0,)),
+        patch.object(m, "REPAIR_AFTER", (0,)),
         patch.object(sc, "VERIFY_DELAY", 0),
         patch.object(m, "JOIN_TIMEOUT", 0.3),
     ):
@@ -821,6 +822,27 @@ async def test_proxy_is_used_when_own_bluetooth_fails(world):
     await remove(w)
     await reset_and_wait(w)
     assert w.radio.tried == ["hci0", "Kitchen proxy"] and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
+
+
+async def test_pairing_mode_started_again_is_tried_at_once(world):
+    w = world
+    w.radio.broken = {"hci0"}
+    await add_entry(w)
+    await remove(w)
+    with patch.object(m, "RETRY_AFTER", (3600,)):
+        await reset_and_wait(w)
+        assert len(w.radio.tried) == 1
+        w.radio.broken, fw, w.radio.fw = set(), w.radio.fw, None
+        await tick(w)
+        w.radio.fw = fw
+        await tick(w)
+        assert len(w.radio.tried) == 1  # only a gap in the signal
+        w.radio.fw = None
+        await tick(w)
+        with patch.object(m, "NEW_START", -1):
+            w.radio.fw = fw
+            await tick(w, 3)
+    assert len(w.radio.tried) == 2 and w.servers.feeds(NEW) == ["Breakfast", "Dinner"]
 
 
 async def test_failed_connection_names_the_adapters(world, caplog):

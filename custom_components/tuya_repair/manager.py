@@ -41,7 +41,10 @@ CHECK_EVERY = timedelta(seconds=5)
 REFRESH_EVERY = timedelta(minutes=30)
 SETTLE = 30  # lets someone who is using their phone go first
 STALE = 90
-RETRY_AFTER = (300, 900, 3600)
+REPAIR_AFTER = (300, 900, 3600)
+RETRY_AFTER = (10, 30, 300, 900, 3600)
+# Pairing mode lasts 3 minutes on most devices, so a later one was started by hand.
+NEW_START = 240
 REPAIR_TRIES = 8
 JOIN_TIMEOUT = 240  # the token lasts 300
 LOG_LENGTH = 200
@@ -95,6 +98,7 @@ class RepairManager:
         self._ignore_before: dict[str, float] = {}
         self._failures: dict[str, int] = {}
         self._not_before: dict[str, float] = {}
+        self._failed_at: dict[str, float] = {}
         self._asked: set[str] = set()
         self._repair_at = 0.0
         self._timer: Callable[[], None] | None = None
@@ -290,6 +294,7 @@ class RepairManager:
         """
         now = time.monotonic()
         found: dict[str, Waiting] = {}
+        before = self.waiting
         adverts: list[tuple[str, str | None, Advertisement, bluetooth.BluetoothServiceInfoBleak]] = []
         for info in bluetooth.async_discovered_service_info(self.hass, connectable=True):
             advert = parse_advertisement(info.service_data, info.manufacturer_data)
@@ -319,6 +324,9 @@ class RepairManager:
             )
         changed = found.keys() != self.waiting.keys()
         self.waiting = found
+        for key in found.keys() - before.keys():
+            if now - self._failed_at.get(key, now) > NEW_START:
+                self._forget_failures(key)
         for device in found.values():
             # A device that was never on this account could be a neighbour's, and
             # adding it means giving it the WiFi password. So the owner decides.
@@ -340,6 +348,10 @@ class RepairManager:
             self._set("watching")
         elif changed:
             self._changed()
+
+    def _forget_failures(self, key: str) -> None:
+        for kept in (self._failures, self._not_before, self._failed_at):
+            kept.pop(key, None)
 
     def _may_add(self, device: Waiting) -> bool:
         """Whether to add it without being asked."""
@@ -558,12 +570,13 @@ class RepairManager:
             _LOGGER.exception("Unexpected error while adding a device")
             reason = "an unexpected error, see Home Assistant's log"
         else:
-            self._failures.pop(device.key, None)
+            self._forget_failures(device.key)
             self._ignore_before[device.key] = time.monotonic()
             self.waiting.pop(device.key, None)
             return None
         failures = self._failures.get(device.key, 0)
         self._failures[device.key] = failures + 1
+        self._failed_at[device.key] = time.monotonic()
         self._not_before[device.key] = time.monotonic() + RETRY_AFTER[min(failures, len(RETRY_AFTER) - 1)]
         text = f"{device.name} could not be added back: {reason}."
         self._log(text, ok=False)
@@ -695,7 +708,7 @@ class RepairManager:
                 self._dismiss(f"scenes_{new_id}")
             all_problems += problems
         tries = max((job["tries"] for job in self.saved["jobs"]), default=1)
-        self._repair_at = time.monotonic() + RETRY_AFTER[min(tries, len(RETRY_AFTER)) - 1]
+        self._repair_at = time.monotonic() + REPAIR_AFTER[min(tries, len(REPAIR_AFTER)) - 1]
         try:
             self.rules = await self.cloud.scenes()
         except CloudError as err:

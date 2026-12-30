@@ -36,7 +36,7 @@ async def async_connect(
                 path.ble_device,
                 name,
                 disconnected_callback=on_disconnect,
-                max_attempts=3,
+                max_attempts=2,
             )
         except (BleakError, TimeoutError) as err:
             _LOGGER.warning("Could not connect through %s: %s", path.scanner.name, err)
